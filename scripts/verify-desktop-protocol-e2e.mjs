@@ -1,4 +1,5 @@
 import { spawn, spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import { createServer } from "node:net";
 import { existsSync, statSync } from "node:fs";
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
@@ -135,16 +136,21 @@ const waitForDownloadedFile = async () => {
 
 const waitForRendererBootstrap = async () => {
   const diagnosticLogPath = join(userDataDirectory, "logs", "desktop.log");
-  const deadline = Date.now() + (Number(process.env.EDGE_EVER_DESKTOP_E2E_TIMEOUT_MS) || 45_000);
+  const timeoutMs = Number(process.env.EDGE_EVER_DESKTOP_E2E_TIMEOUT_MS) || 60_000;
+  const deadline = Date.now() + timeoutMs;
+  let lastLog = "";
   while (Date.now() < deadline) {
     if (existsSync(diagnosticLogPath)) {
-      const log = await readFile(diagnosticLogPath, "utf8");
-      if (log.includes("renderer.bootstrap-ready")) return;
+      lastLog = await readFile(diagnosticLogPath, "utf8");
+      if (lastLog.includes("renderer.bootstrap-ready")) return;
     }
     if (child?.exitCode !== null) break;
     await wait(100);
   }
-  throw new Error("Renderer bootstrap did not complete before protocol e2e");
+  throw new Error([
+    `Renderer bootstrap did not complete before protocol e2e within ${timeoutMs}ms (exit=${child?.exitCode ?? "running"})`,
+    lastLog && `Diagnostic log:\n${lastLog}`,
+  ].filter(Boolean).join("\n\n"));
 };
 
 const attachFileToInput = async (filePath) => {
@@ -186,7 +192,11 @@ try {
   await writeFile(inputFixturePath, fixtureBytes);
   await writeFile(join(userDataDirectory, "installation-confirmed"), "e2e");
   await writeFile(join(resourceCacheDirectory, `${cachedResourceId}.bin`), fixtureBytes);
-  await writeFile(join(resourceCacheDirectory, `${cachedResourceId}.json`), JSON.stringify({ contentType: "text/plain; charset=utf-8" }));
+  await writeFile(join(resourceCacheDirectory, `${cachedResourceId}.json`), JSON.stringify({
+    contentType: "text/plain; charset=utf-8",
+    byteSize: fixtureBytes.byteLength,
+    sha256: createHash("sha256").update(fixtureBytes).digest("hex"),
+  }));
 
   const port = await availablePort();
   child = spawn(executablePath, [

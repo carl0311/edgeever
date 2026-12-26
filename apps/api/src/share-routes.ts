@@ -1,33 +1,48 @@
-import { setSvgResourceSecurityHeaders, accountNoteProseFromRow, collectMemoLinkIds, isPdfAttachment, MemoShareUpdateSchema, NoteBodyFontUpdateSchema, NoteProseUpdateSchema, parsePublishedNoteBodyFont, publicNoteProseFromAccount, PublicShareUnlockSchema, resolveMemoContentDoc, resolvePlayableMediaMimeType, sanitizeNoteProseCss, type AccountNoteProse, type ManagedMemoShare, type MemoShare, type NoteProseAccountRow, type PublicMemoShare, type TiptapDoc } from "@edgeever/shared";
+import { hydrateSharedMemo } from "./table-memo-storage";
+import { accountNoteProseFromRow, collectMemoLinkIds, MemoShareUpdateSchema, NoteBodyFontUpdateSchema, NoteProseUpdateSchema, parsePublishedNoteBodyFont, publicNoteProseFromAccount, PublicShareUnlockSchema, resolveMemoContentDoc, sanitizeNoteProseCss, type AccountNoteProse, type ManagedMemoShare, type MemoShare, type NoteProseAccountRow, type PublicMemoShare, type TiptapDoc } from "@edgeever/shared";
 import { zValidator } from "@hono/zod-validator";
 import type { Hono } from "hono";
-import type { AppContext, AppEnv } from "./api-context";
+import type { AppContext, AppEnv, Bindings } from "./api-context";
 import { audit } from "./audit";
 import { hashPassword, randomToken, verifyPassword } from "./auth-crypto";
 import { parseByteRange, rangeNotSatisfiable } from "./byte-range";
+import { isDemoModeEnabled } from "./demo-mode";
+import {
+  buildPublicShareReportHref,
+  getPublicShareOrigin,
+  getPublicShareReportUrl,
+  isPublicSharingEnabled,
+} from "./instance-policy";
 import { createId, isoNow, parseJsonArray } from "./entity-utils";
 import { apiError, notFound } from "./http-errors";
+import { isMemoShareExpired, recordMemoShareView } from "./memo-share-access";
 import { resolveObjectStorage } from "./object-storage";
 import { getAuditActor, getWorkspaceId, requireUser } from "./request-auth";
-import { contentDispositionAttachment, contentDispositionInline } from "./resource-service";
+import { createResourceBlobResponse } from "./resource-service";
 import {
   isShareUnlockBlocked,
   nextShareUnlockFailure,
 } from "./share-access";
-import { allowPasswordProtectedShare, setShareAccessCookie } from "./share-http-access";
+import { allowPasswordProtectedShare, setShareAccessCookie, shareAccessCookiePath } from "./share-http-access";
 import { encryptSharePassword, readSharePassword } from "./share-password-encryption";
+import { resolveMemoShareToken } from "./share-page";
 import { generateSharePassword } from "./share-password";
 
 const SHARE_TOKEN_BYTES = 32;
-const SHARE_TOKEN_PATTERN = /^[A-Za-z0-9_-]{43}$/;
 
 type MemoShareRow = {
   password_encrypted?: string | null;
   memo_id: string;
   token: string;
+  slug?: string | null;
   created_at: string;
   updated_at: string;
   password_hash: string | null;
+  show_updated_at?: number | null;
+  show_branding?: number | null;
+  expires_at?: string | null;
+  view_count?: number | null;
+  last_viewed_at?: string | null;
 };
 type ManagedMemoShareRow = MemoShareRow & {
   title: string | null;
@@ -36,17 +51,25 @@ type ManagedMemoShareRow = MemoShareRow & {
 };
 type PublicMemoShareRow = {
   workspace_id: string;
+  slug?: string | null;
+  memo_id: string;
+  content_text: string;
+  shared_table_revision?: number | null;
   title: string | null;
   content_json: string;
   content_markdown: string;
   tags_json: string;
   updated_at: string;
   password_hash: string | null;
+  expires_at: string | null;
+  show_updated_at?: number | null;
+  show_branding?: number | null;
   note_body_font: string | null;
 } & NoteProseAccountRow;
 type ShareGateRow = {
   workspace_id: string;
   password_hash: string | null;
+  expires_at: string | null;
   unlock_failed_count: number;
   unlock_window_started_at: string | null;
   unlock_blocked_until: string | null;
@@ -61,26 +84,29 @@ type SharedResourceRow = {
   byte_size: number;
   workspace_id: string;
   password_hash: string | null;
+  expires_at: string | null;
 };
 
 const mapMemoShare = (row: MemoShareRow, password?: string): MemoShare => ({
   memoId: row.memo_id,
   token: row.token,
+  slug: row.slug ?? null,
   createdAt: row.created_at,
   updatedAt: row.updated_at,
   passwordProtected: Boolean(row.password_hash),
+  showUpdatedAt: row.show_updated_at !== 0,
+  showBranding: row.show_branding !== 0,
+  expiresAt: row.expires_at ?? null,
+  expired: isMemoShareExpired(row.expires_at),
+  viewCount: row.view_count ?? 0,
+  lastViewedAt: row.last_viewed_at ?? null,
   ...(password ? { password } : {}),
 });
 
-const contentDisposition = (kind: SharedResourceRow["kind"], mimeType: string | null, filename: string | null) => {
-  const inline = kind === "image" || isPdfAttachment(mimeType, filename) || Boolean(resolvePlayableMediaMimeType(mimeType, filename));
-  return inline ? contentDispositionInline(filename) : contentDispositionAttachment(filename);
-};
+const resolveShareToken = (c: AppContext, value: string) => resolveMemoShareToken(c.env.storage.db, value);
 
-const normalizeShareToken = (value: string) => {
-  const token = value.trim();
-  return SHARE_TOKEN_PATTERN.test(token) ? token : null;
-};
+const shareSlugTaken = (c: AppContext) =>
+  apiError(c, "share_slug_taken", "This share address is already in use", 409);
 
 const sharePasswordRequired = (c: AppContext) =>
   apiError(c, "share_password_required", "Password required to view this shared note", 403);
@@ -91,19 +117,27 @@ const sharePasswordInvalid = (c: AppContext) =>
 const shareUnlockRateLimited = (c: AppContext) =>
   apiError(c, "share_unlock_rate_limited", "Too many share password attempts. Try again later.", 429);
 
+// Distinct from 404 so the page can say the link expired; it reveals nothing about the note.
+const shareExpired = (c: AppContext) => {
+  c.header("Cache-Control", "private, no-store");
+  c.header("X-Robots-Tag", "noindex, nofollow, noarchive");
+  return apiError(c, "share_expired", "This shared link has expired", 410);
+};
+
 const loadShareGate = async (c: AppContext, token: string) =>
   c.env.storage.db.prepare(
-    `SELECT ms.workspace_id, ms.password_hash, ms.unlock_failed_count, ms.unlock_window_started_at, ms.unlock_blocked_until
+    `SELECT ms.workspace_id, ms.password_hash, ms.expires_at, ms.unlock_failed_count, ms.unlock_window_started_at, ms.unlock_blocked_until
      FROM memo_shares ms
      INNER JOIN memos m ON m.id = ms.memo_id AND m.workspace_id = ms.workspace_id
      WHERE ms.token = ? AND m.is_deleted = 0
      LIMIT 1`
   ).bind(token).first<ShareGateRow>();
 
-const selectMemoShareSql = `SELECT memo_id, token, created_at, updated_at, password_hash, password_encrypted
+const selectMemoShareSql = `SELECT memo_id, token, slug, created_at, updated_at, password_hash, password_encrypted, show_updated_at, show_branding,
+         expires_at, view_count, last_viewed_at
   FROM memo_shares WHERE memo_id = ? AND workspace_id = ?`;
 
-const NOTE_PROSE_COLUMNS = `note_prose_font_size, note_prose_line_height, note_prose_palette, note_prose_custom_css, note_prose_custom_colors`;
+const NOTE_PROSE_COLUMNS = `note_prose_font_size, note_prose_line_height, note_prose_palette, note_prose_custom_css, note_prose_custom_colors, note_prose_code_collapse_style, note_prose_code_collapse_min_lines`;
 
 const presentAccountNoteProse = (row: NoteProseAccountRow | null): AccountNoteProse => {
   const account = accountNoteProseFromRow(row);
@@ -137,93 +171,104 @@ export const serveSharedResource = async (c: AppContext, resource: SharedResourc
   );
   if (!object) return notFound(c, "Shared resource not found");
 
-  const headers = new Headers();
-  object.writeHttpMetadata(headers);
-  const playableMimeType = resolvePlayableMediaMimeType(resource.mime_type, resource.filename);
-  headers.set(
-    "Content-Type",
-    isPdfAttachment(resource.mime_type, resource.filename)
-      ? "application/pdf"
-      : playableMimeType ?? resource.mime_type ?? headers.get("Content-Type") ?? "application/octet-stream",
-  );
-  headers.set("Accept-Ranges", "bytes");
-  if (byteRange.kind === "range") {
-    const length = object.range?.length ?? byteRange.range.length;
-    headers.set("Content-Length", String(length));
-    headers.set(
-      "Content-Range",
-      `bytes ${byteRange.range.offset}-${byteRange.range.offset + length - 1}/${resource.byte_size}`,
-    );
-  } else {
-    headers.set("Content-Length", String(resource.byte_size));
-  }
-  headers.set("Content-Disposition", contentDisposition(resource.kind, resource.mime_type, resource.filename));
-  headers.set("Cache-Control", "private, no-store");
-  headers.set("X-Content-Type-Options", "nosniff");
-  setSvgResourceSecurityHeaders(headers);
-  headers.set("X-Robots-Tag", "noindex, nofollow, noarchive");
-  return new Response(object.body, { headers, status: byteRange.kind === "range" ? 206 : 200 });
+  return createResourceBlobResponse(resource, object, byteRange, {
+    extraHeaders: {
+      "Cache-Control": "private, no-store",
+      "X-Robots-Tag": "noindex, nofollow, noarchive",
+    },
+  });
 };
 
-export const registerPublicShareRoutes = (app: Hono<AppEnv>) => {
+export const registerPublicShareRoutes = (
+  app: Hono<AppEnv>,
+  dependencies?: { isDemoMode?: (env: Bindings) => boolean },
+) => {
+  const checkDemoMode = dependencies?.isDemoMode ?? ((env: Bindings) => isDemoModeEnabled(env.EDGE_EVER_DEMO_MODE));
+
+  app.use("/api/public/shares/*", async (c, next) => {
+    if (checkDemoMode(c.env)) return notFound(c, "Shared note not found");
+    if (!isPublicSharingEnabled(c.env)) {
+      return apiError(c, "public_sharing_disabled", "Public sharing is disabled on this instance.", 403);
+    }
+    await next();
+  });
+
   app.get("/api/public/shares/:token", async (c) => {
-    const token = normalizeShareToken(c.req.param("token"));
+    const token = await resolveShareToken(c, c.req.param("token"));
     if (!token) return notFound(c, "Shared note not found");
 
     const row = await c.env.storage.db.prepare(
-      `SELECT ms.workspace_id, m.title, mc.content_json, mc.content_markdown, m.tags_json, m.updated_at, ms.password_hash,
+      `SELECT ms.workspace_id, ms.slug, m.id AS memo_id, m.title, mc.content_json, mc.content_markdown, mc.content_text, mc.shared_table_revision, m.tags_json, m.updated_at, ms.password_hash, ms.expires_at, ms.show_updated_at, ms.show_branding,
               u.note_body_font, u.note_prose_font_size, u.note_prose_line_height, u.note_prose_palette,
-              u.note_prose_custom_css, u.note_prose_custom_colors
+              u.note_prose_custom_css, u.note_prose_custom_colors, u.note_prose_code_collapse_style,
+              u.note_prose_code_collapse_min_lines
        FROM memo_shares ms
        INNER JOIN memos m ON m.id = ms.memo_id AND m.workspace_id = ms.workspace_id
-       INNER JOIN memo_contents mc ON mc.memo_id = m.id
+       INNER JOIN memo_contents_for_read mc ON mc.memo_id = m.id
        LEFT JOIN users u ON u.id = ms.created_by
        WHERE ms.token = ? AND m.is_deleted = 0
        LIMIT 1`
     ).bind(token).first<PublicMemoShareRow>();
     if (!row) return notFound(c, "Shared note not found");
+    const now = isoNow();
+    if (isMemoShareExpired(row.expires_at, now)) return shareExpired(c);
     if (row.password_hash && !(await allowPasswordProtectedShare(c, token, row.password_hash))) {
       return sharePasswordRequired(c);
     }
 
-    const contentJson = JSON.parse(row.content_json) as TiptapDoc;
-    const referencedMemoIds = collectMemoLinkIds(resolveMemoContentDoc(contentJson, row.content_markdown));
+    const projected = await hydrateSharedMemo(c.env.storage.db, row.workspace_id, row.memo_id, row);
+    const contentJson = JSON.parse(projected.content_json) as TiptapDoc;
+    const referencedMemoIds = collectMemoLinkIds(resolveMemoContentDoc(contentJson, projected.content_markdown));
     const memoShareTokens: Record<string, string> = {};
     for (let offset = 0; offset < referencedMemoIds.length; offset += 80) {
       const batch = referencedMemoIds.slice(offset, offset + 80);
       const placeholders = batch.map(() => "?").join(", ");
       const linkedShares = await c.env.storage.db.prepare(
-        `SELECT ms.memo_id, ms.token
+        `SELECT ms.memo_id, COALESCE(ms.slug, ms.token) AS token
          FROM memo_shares ms
          INNER JOIN memos m ON m.id = ms.memo_id AND m.workspace_id = ms.workspace_id
-         WHERE ms.workspace_id = ? AND ms.memo_id IN (${placeholders}) AND m.is_deleted = 0`
-      ).bind(row.workspace_id, ...batch).all<ReferencedMemoShareRow>();
+         WHERE ms.workspace_id = ? AND ms.memo_id IN (${placeholders}) AND m.is_deleted = 0
+           AND (ms.expires_at IS NULL OR ms.expires_at > ?)`
+      ).bind(row.workspace_id, ...batch, now).all<ReferencedMemoShareRow>();
       for (const linkedShare of linkedShares.results) {
         memoShareTokens[linkedShare.memo_id] = linkedShare.token;
       }
     }
 
+    const reportBaseUrl = getPublicShareReportUrl(c.env);
+    const shareOrigin = getPublicShareOrigin(c.env) ?? new URL(c.req.url).origin;
+    const canonicalPageUrl = `${shareOrigin}/share/${encodeURIComponent(row.slug ?? token)}`;
+    const reportAbuseUrl = reportBaseUrl
+      ? buildPublicShareReportHref(reportBaseUrl, canonicalPageUrl)
+      : null;
+
     const share: PublicMemoShare = {
       title: row.title,
       contentJson,
-      contentMarkdown: row.content_markdown,
+      contentMarkdown: projected.content_markdown,
       tags: parseJsonArray(row.tags_json),
       updatedAt: row.updated_at,
       memoShareTokens,
       bodyFont: parsePublishedNoteBodyFont(row.note_body_font),
       prose: publicNoteProseFromAccount(presentAccountNoteProse(row)),
+      showUpdatedAt: row.show_updated_at !== 0,
+      showBranding: row.show_branding !== 0,
+      ...(reportAbuseUrl ? { reportAbuseUrl } : {}),
     };
+    // Hono answers HEAD through this GET handler; a probe is not a view.
+    if (c.req.method === "GET") await recordMemoShareView(c.env.storage.db, token);
     c.header("Cache-Control", "private, no-store");
     c.header("X-Robots-Tag", "noindex, nofollow, noarchive");
     return c.json({ share });
   });
 
   app.post("/api/public/shares/:token/unlock", zValidator("json", PublicShareUnlockSchema), async (c) => {
-    const token = normalizeShareToken(c.req.param("token"));
+    const token = await resolveShareToken(c, c.req.param("token"));
     if (!token) return notFound(c, "Shared note not found");
 
     const gate = await loadShareGate(c, token);
     if (!gate) return notFound(c, "Shared note not found");
+    if (isMemoShareExpired(gate.expires_at)) return shareExpired(c);
     if (!gate.password_hash) {
       return apiError(c, "share_password_not_required", "This shared note does not require a password", 400);
     }
@@ -247,19 +292,20 @@ export const registerPublicShareRoutes = (app: Hono<AppEnv>) => {
        SET unlock_failed_count = 0, unlock_window_started_at = NULL, unlock_blocked_until = NULL
        WHERE token = ?`
     ).bind(token).run();
-    await setShareAccessCookie(c, token, gate.password_hash);
+    // Scope the grant to the address the visitor used, so a slug link keeps its unlock.
+    await setShareAccessCookie(c, token, gate.password_hash, shareAccessCookiePath(c.req.param("token").trim()));
     c.header("Cache-Control", "private, no-store");
     c.header("X-Robots-Tag", "noindex, nofollow, noarchive");
     return c.json({ ok: true });
   });
 
   app.get("/api/public/shares/:token/resources/:resourceId/blob", async (c) => {
-    const token = normalizeShareToken(c.req.param("token"));
+    const token = await resolveShareToken(c, c.req.param("token"));
     if (!token) return notFound(c, "Shared resource not found");
 
     const resource = await c.env.storage.db.prepare(
       `SELECT r.object_key, r.storage_config_id, r.kind, r.mime_type, r.filename, r.byte_size,
-              ms.workspace_id, ms.password_hash
+              ms.workspace_id, ms.password_hash, ms.expires_at
        FROM memo_shares ms
        INNER JOIN memos m ON m.id = ms.memo_id AND m.workspace_id = ms.workspace_id
        INNER JOIN resources r ON r.memo_id = m.id
@@ -267,6 +313,7 @@ export const registerPublicShareRoutes = (app: Hono<AppEnv>) => {
        LIMIT 1`
     ).bind(token, c.req.param("resourceId")).first<SharedResourceRow>();
     if (!resource) return notFound(c, "Shared resource not found");
+    if (isMemoShareExpired(resource.expires_at)) return shareExpired(c);
     if (resource.password_hash && !(await allowPasswordProtectedShare(c, token, resource.password_hash))) {
       return sharePasswordRequired(c);
     }
@@ -275,7 +322,12 @@ export const registerPublicShareRoutes = (app: Hono<AppEnv>) => {
   });
 };
 
-export const registerMemoShareRoutes = (app: Hono<AppEnv>) => {
+export const registerMemoShareRoutes = (
+  app: Hono<AppEnv>,
+  dependencies?: { isDemoMode?: (env: Bindings) => boolean },
+) => {
+  const checkDemoMode = dependencies?.isDemoMode ?? ((env: Bindings) => isDemoModeEnabled(env.EDGE_EVER_DEMO_MODE));
+
   app.get("/api/v1/memo-shares", async (c) => {
     const denied = requireUser(c);
     if (denied) return denied;
@@ -285,7 +337,8 @@ export const registerMemoShareRoutes = (app: Hono<AppEnv>) => {
     const limit = Number.isSafeInteger(parsedLimit) ? Math.min(100, Math.max(1, parsedLimit)) : 50;
     const offset = Number.isSafeInteger(parsedOffset) ? Math.min(1_000_000, Math.max(0, parsedOffset)) : 0;
     const rows = await c.env.storage.db.prepare(
-      `SELECT ms.memo_id, ms.token, ms.created_at, ms.updated_at, ms.password_hash,
+      `SELECT ms.memo_id, ms.token, ms.slug, ms.created_at, ms.updated_at, ms.password_hash, ms.show_updated_at, ms.show_branding,
+              ms.expires_at, ms.view_count, ms.last_viewed_at,
               m.title, m.notebook_id, n.name AS notebook_name
        FROM memo_shares ms
        INNER JOIN memos m ON m.id = ms.memo_id AND m.workspace_id = ms.workspace_id
@@ -307,6 +360,9 @@ export const registerMemoShareRoutes = (app: Hono<AppEnv>) => {
   app.put("/api/v1/me/note-body-font", zValidator("json", NoteBodyFontUpdateSchema), async (c) => {
     const denied = requireUser(c);
     if (denied) return denied;
+    if (checkDemoMode(c.env)) {
+      return apiError(c, "demo_mode_restricted", "Note body font is local-only in demo mode", 403);
+    }
     const actorId = c.get("auth").actorId;
     if (!actorId) return apiError(c, "note_body_font_unavailable", "This session cannot publish a note font", 403);
     const bodyFont = c.req.valid("json").bodyFont;
@@ -329,6 +385,9 @@ export const registerMemoShareRoutes = (app: Hono<AppEnv>) => {
   app.put("/api/v1/me/note-prose", zValidator("json", NoteProseUpdateSchema), async (c) => {
     const denied = requireUser(c);
     if (denied) return denied;
+    if (checkDemoMode(c.env)) {
+      return apiError(c, "demo_mode_restricted", "Note typography settings are local-only in demo mode", 403);
+    }
     const actorId = c.get("auth").actorId;
     if (!actorId) return apiError(c, "note_prose_unavailable", "This session cannot update note prose settings", 403);
     const patch = c.req.valid("json");
@@ -354,6 +413,14 @@ export const registerMemoShareRoutes = (app: Hono<AppEnv>) => {
       assignments.push("note_prose_custom_colors = ?");
       values.push(patch.customColors === null ? null : JSON.stringify(patch.customColors));
     }
+    if (patch.codeCollapseStyle !== undefined) {
+      assignments.push("note_prose_code_collapse_style = ?");
+      values.push(patch.codeCollapseStyle);
+    }
+    if (patch.codeCollapseMinLines !== undefined) {
+      assignments.push("note_prose_code_collapse_min_lines = ?");
+      values.push(patch.codeCollapseMinLines);
+    }
     assignments.push("updated_at = ?");
     values.push(isoNow(), actorId);
     await c.env.storage.db.prepare(
@@ -370,7 +437,8 @@ export const registerMemoShareRoutes = (app: Hono<AppEnv>) => {
 
     c.header("Cache-Control", "private, no-store");
     const row = await c.env.storage.db.prepare(
-      `SELECT ms.memo_id, ms.token, ms.created_at, ms.updated_at, ms.password_hash, ms.password_encrypted
+      `SELECT ms.memo_id, ms.token, ms.slug, ms.created_at, ms.updated_at, ms.password_hash, ms.password_encrypted, ms.show_updated_at, ms.show_branding,
+              ms.expires_at, ms.view_count, ms.last_viewed_at
        FROM memo_shares ms
        INNER JOIN memos m ON m.id = ms.memo_id AND m.workspace_id = ms.workspace_id
        WHERE ms.memo_id = ? AND ms.workspace_id = ? AND m.is_deleted = 0
@@ -382,6 +450,12 @@ export const registerMemoShareRoutes = (app: Hono<AppEnv>) => {
   app.post("/api/v1/memos/:id/share", async (c) => {
     const denied = requireUser(c);
     if (denied) return denied;
+    if (checkDemoMode(c.env)) {
+      return apiError(c, "demo_mode_restricted", "Public sharing is disabled in demo mode.", 403);
+    }
+    if (!isPublicSharingEnabled(c.env)) {
+      return apiError(c, "public_sharing_disabled", "Public sharing is disabled on this instance.", 403);
+    }
 
     c.header("Cache-Control", "private, no-store");
     const memoId = c.req.param("id");
@@ -417,6 +491,12 @@ export const registerMemoShareRoutes = (app: Hono<AppEnv>) => {
   app.patch("/api/v1/memos/:id/share", zValidator("json", MemoShareUpdateSchema), async (c) => {
     const denied = requireUser(c);
     if (denied) return denied;
+    if (checkDemoMode(c.env)) {
+      return apiError(c, "demo_mode_restricted", "Public sharing is disabled in demo mode.", 403);
+    }
+    if (!isPublicSharingEnabled(c.env)) {
+      return apiError(c, "public_sharing_disabled", "Public sharing is disabled on this instance.", 403);
+    }
 
     c.header("Cache-Control", "private, no-store");
     const memoId = c.req.param("id");
@@ -430,7 +510,77 @@ export const registerMemoShareRoutes = (app: Hono<AppEnv>) => {
 
     const now = isoNow();
     const actor = getAuditActor(c);
-    if (!c.req.valid("json").passwordProtected) {
+    const { passwordProtected, password, slug, showUpdatedAt, showBranding, expiresAt } = c.req.valid("json");
+    const nextExpiresAt = expiresAt ? new Date(expiresAt).toISOString() : expiresAt;
+    if (nextExpiresAt && nextExpiresAt <= now) {
+      return apiError(c, "share_expiry_invalid", "The expiry must be in the future", 400);
+    }
+    if (slug !== undefined && slug !== (existing.slug ?? null)) {
+      if (slug !== null) {
+        await c.env.storage.db.prepare(
+          `INSERT OR IGNORE INTO memo_share_slug_claims (slug, workspace_id, created_at) VALUES (?, ?, ?)`
+        ).bind(slug, workspaceId, now).run();
+        const claim = await c.env.storage.db.prepare(
+          `SELECT workspace_id FROM memo_share_slug_claims WHERE slug = ?`
+        ).bind(slug).first<{ workspace_id: string }>();
+        if (claim?.workspace_id !== workspaceId) return shareSlugTaken(c);
+        const owner = await c.env.storage.db.prepare(
+          `SELECT memo_id FROM memo_shares WHERE slug = ? LIMIT 1`
+        ).bind(slug).first<{ memo_id: string }>();
+        if (owner) return shareSlugTaken(c);
+      }
+      try {
+        await c.env.storage.db.prepare(
+          `UPDATE memo_shares SET slug = ?, updated_at = ? WHERE memo_id = ? AND workspace_id = ?`
+        ).bind(slug, now, memoId, workspaceId).run();
+      } catch (error) {
+        // A concurrent claim of the same slug loses on the unique index.
+        if (String(error).includes("UNIQUE")) return shareSlugTaken(c);
+        throw error;
+      }
+      await audit(c.env.storage.db, actor.actorType, actor.actorId, slug ? "memo.share_slug_set" : "memo.share_slug_clear", "memo", memoId, {});
+    }
+    if ((showUpdatedAt !== undefined && showUpdatedAt !== (existing.show_updated_at !== 0)) ||
+        (showBranding !== undefined && showBranding !== (existing.show_branding !== 0))) {
+      await c.env.storage.db.prepare(
+        `UPDATE memo_shares
+         SET show_updated_at = COALESCE(?, show_updated_at), show_branding = COALESCE(?, show_branding), updated_at = ?
+         WHERE memo_id = ? AND workspace_id = ?`
+      ).bind(
+        showUpdatedAt === undefined ? null : Number(showUpdatedAt),
+        showBranding === undefined ? null : Number(showBranding),
+        now, memoId, workspaceId,
+      ).run();
+      await audit(
+        c.env.storage.db,
+        actor.actorType,
+        actor.actorId,
+        "memo.share_presentation_update",
+        "memo",
+        memoId,
+        { showUpdatedAt, showBranding },
+      );
+    }
+    if (nextExpiresAt !== undefined && nextExpiresAt !== (existing.expires_at ?? null)) {
+      await c.env.storage.db.prepare(
+        `UPDATE memo_shares SET expires_at = ?, updated_at = ? WHERE memo_id = ? AND workspace_id = ?`
+      ).bind(nextExpiresAt, now, memoId, workspaceId).run();
+      await audit(
+        c.env.storage.db,
+        actor.actorType,
+        actor.actorId,
+        nextExpiresAt ? "memo.share_expiry_set" : "memo.share_expiry_clear",
+        "memo",
+        memoId,
+        nextExpiresAt ? { expiresAt: nextExpiresAt } : {},
+      );
+    }
+    if (passwordProtected === undefined && password === undefined) {
+      const current = await c.env.storage.db.prepare(selectMemoShareSql)
+        .bind(memoId, workspaceId).first<MemoShareRow>() ?? existing;
+      return c.json({ share: mapMemoShare(current, current.password_hash ? await readSharePassword(current.password_encrypted, current.token, c.env, current.password_hash) : undefined) });
+    }
+    if (passwordProtected === false) {
       await c.env.storage.db.prepare(
         `UPDATE memo_shares
          SET password_hash = NULL, password_encrypted = NULL, unlock_failed_count = 0, unlock_window_started_at = NULL,
@@ -443,9 +593,9 @@ export const registerMemoShareRoutes = (app: Hono<AppEnv>) => {
       return c.json({ share: mapMemoShare(cleared ?? { ...existing, password_hash: null, updated_at: now }) });
     }
 
-    const password = generateSharePassword();
-    const passwordHash = await hashPassword(password);
-    const encrypted = await encryptSharePassword(password, existing.token, c.env);
+    const nextPassword = password ?? generateSharePassword();
+    const passwordHash = await hashPassword(nextPassword);
+    const encrypted = await encryptSharePassword(nextPassword, existing.token, c.env);
     await c.env.storage.db.prepare(
       `UPDATE memo_shares
        SET password_hash = ?, password_encrypted = ?, unlock_failed_count = 0, unlock_window_started_at = NULL,
@@ -459,11 +609,11 @@ export const registerMemoShareRoutes = (app: Hono<AppEnv>) => {
       existing.password_hash ? "memo.share_password_rotate" : "memo.share_password_set",
       "memo",
       memoId,
-      {},
+      { custom: Boolean(password) },
     );
     const updated = await c.env.storage.db.prepare(selectMemoShareSql)
       .bind(memoId, workspaceId).first<MemoShareRow>();
-    return c.json({ share: mapMemoShare(updated ?? { ...existing, password_hash: passwordHash, updated_at: now }, password) });
+    return c.json({ share: mapMemoShare(updated ?? { ...existing, password_hash: passwordHash, updated_at: now }, nextPassword) });
   });
 
   app.delete("/api/v1/memos/:id/share", async (c) => {

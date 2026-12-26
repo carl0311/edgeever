@@ -14,6 +14,15 @@
   "platformZhihu": {
     "message": "知乎"
   },
+  "saveBookmark": {
+    "message": "保存书签"
+  },
+  "defaultCaptureMode": {
+    "message": "默认收藏方式"
+  },
+  "savingBookmark": {
+    "message": "正在保存书签…"
+  },
   "saveCurrentPage": {
     "message": "剪藏当前网页"
   },
@@ -28,6 +37,9 @@
   },
   "savedToEdgeEver": {
     "message": "已保存到 EdgeEver。"
+  },
+  "savedImagesInBackground": {
+    "message": "已保存到 EdgeEver，图片正在后台转存……"
   },
   "saveFailed": {
     "message": "保存失败。"
@@ -110,8 +122,14 @@
   "projectAndSource": {
     "message": "GitHub 项目与源码"
   },
+  "agplLicense": {
+    "message": "AGPL-3.0 协议"
+  },
+  "legalNotice": {
+    "message": "Copyright © 2026 EdgeEver Contributors · 基于 AGPL-3.0 开源发布，按原样提供且无任何担保。"
+  },
   "reportIssue": {
-    "message": "反馈问题"
+    "message": "提个 Issue"
   },
   "privacyPolicy": {
     "message": "隐私政策"
@@ -152,6 +170,9 @@
         "content": "$1"
       }
     }
+  },
+  "discourseLoadedPosts": {
+    "message": "剪藏时已加载的楼层"
   },
   "sourceLabel": {
     "message": "来源"
@@ -507,6 +528,9 @@
   "videoNotRead": {
     "message": "没有读到这个视频"
   },
+  "feishuEmbeddedMedia": {
+    "message": "嵌入媒体"
+  },
   "videoSourceLabel": {
     "message": "来源"
   },
@@ -787,5 +811,70 @@
   },
   "modelDirectDenied": {
     "message": "未获得模型访问权限。"
+  },
+  "regionSelect": {
+    "message": "选择区域"
+  },
+  "regionPickerTitle": {
+    "message": "选择要剪藏的区域"
+  },
+  "regionPickHint": {
+    "message": "移动鼠标预览，点击选中内容块。Esc 取消。"
+  },
+  "regionSelected": {
+    "message": "已选中区域"
+  },
+  "regionAdjustHint": {
+    "message": "← → 扩大 / 缩小 · ↑ ↓ 相邻区域 · Enter 保存"
+  },
+  "regionExpand": {
+    "message": "扩大"
+  },
+  "regionShrink": {
+    "message": "缩小"
+  },
+  "regionReselect": {
+    "message": "重新选择"
+  },
+  "regionSave": {
+    "message": "保存到 EdgeEver"
+  },
+  "regionCancel": {
+    "message": "取消"
+  },
+  "regionEmpty": {
+    "message": "该区域没有可读内容或已被移除，请重新选择。"
+  },
+  "organizeClip": {
+    "message": "整理"
+  },
+  "clipNotebook": {
+    "message": "笔记本"
+  },
+  "clipTags": {
+    "message": "标签"
+  },
+  "addClipTag": {
+    "message": "添加标签"
+  },
+  "removeClipTag": {
+    "message": "移除 $TAG$",
+    "placeholders": {
+      "tag": {
+        "content": "$1"
+      }
+    }
+  },
+  "applyClipChanges": {
+    "message": "保存修改"
+  },
+  "clipUpdated": {
+    "message": "修改已保存。"
+  },
+  "clipInstanceChanged": {
+    "message": "请切回保存此剪藏的实例。"
+  },
+  "clipEditorFailed": {
+    "message": "无法打开剪藏编辑窗口。"
   }
 }

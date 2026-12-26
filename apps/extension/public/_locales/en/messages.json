@@ -14,6 +14,15 @@
   "platformZhihu": {
     "message": "Zhihu"
   },
+  "saveBookmark": {
+    "message": "Save bookmark"
+  },
+  "defaultCaptureMode": {
+    "message": "Default action"
+  },
+  "savingBookmark": {
+    "message": "Saving bookmark…"
+  },
   "saveCurrentPage": {
     "message": "Clip current page"
   },
@@ -28,6 +37,9 @@
   },
   "savedToEdgeEver": {
     "message": "Saved to EdgeEver."
+  },
+  "savedImagesInBackground": {
+    "message": "Saved to EdgeEver. Images are being archived in the background…"
   },
   "saveFailed": {
     "message": "Failed to save."
@@ -110,6 +122,12 @@
   "projectAndSource": {
     "message": "GitHub project & source"
   },
+  "agplLicense": {
+    "message": "AGPL-3.0 License"
+  },
+  "legalNotice": {
+    "message": "Copyright © 2026 EdgeEver Contributors · Licensed under AGPL-3.0 with ABSOLUTELY NO WARRANTY."
+  },
   "reportIssue": {
     "message": "Report an issue"
   },
@@ -152,6 +170,9 @@
         "content": "$1"
       }
     }
+  },
+  "discourseLoadedPosts": {
+    "message": "Posts loaded at capture time"
   },
   "sourceLabel": {
     "message": "Source"
@@ -507,6 +528,9 @@
   "videoNotRead": {
     "message": "Could not read this video."
   },
+  "feishuEmbeddedMedia": {
+    "message": "Embedded media"
+  },
   "videoSourceLabel": {
     "message": "Source"
   },
@@ -787,5 +811,70 @@
   },
   "modelDirectDenied": {
     "message": "Model access was not granted."
+  },
+  "regionSelect": {
+    "message": "Select area"
+  },
+  "regionPickerTitle": {
+    "message": "Select an area to clip"
+  },
+  "regionPickHint": {
+    "message": "Move over the page and click a content block. Esc to cancel."
+  },
+  "regionSelected": {
+    "message": "Area selected"
+  },
+  "regionAdjustHint": {
+    "message": "← → Larger / smaller · ↑ ↓ Adjacent area · Enter to save"
+  },
+  "regionExpand": {
+    "message": "Larger"
+  },
+  "regionShrink": {
+    "message": "Smaller"
+  },
+  "regionReselect": {
+    "message": "Reselect"
+  },
+  "regionSave": {
+    "message": "Save to EdgeEver"
+  },
+  "regionCancel": {
+    "message": "Cancel"
+  },
+  "regionEmpty": {
+    "message": "This area is empty or no longer available. Select another area."
+  },
+  "organizeClip": {
+    "message": "Organize"
+  },
+  "clipNotebook": {
+    "message": "Notebook"
+  },
+  "clipTags": {
+    "message": "Tags"
+  },
+  "addClipTag": {
+    "message": "Add a tag"
+  },
+  "removeClipTag": {
+    "message": "Remove $TAG$",
+    "placeholders": {
+      "tag": {
+        "content": "$1"
+      }
+    }
+  },
+  "applyClipChanges": {
+    "message": "Save changes"
+  },
+  "clipUpdated": {
+    "message": "Changes saved."
+  },
+  "clipInstanceChanged": {
+    "message": "Switch back to the instance where you saved this clip."
+  },
+  "clipEditorFailed": {
+    "message": "Could not open the clip editor."
   }
 }

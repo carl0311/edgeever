@@ -114,6 +114,7 @@ describe("client-side note media preparation", () => {
   test.each([
     ["default English", undefined, "speech-service-check.en-US.mp3"],
     ["Chinese", "zh-CN", "speech-service-check.zh-CN.mp3"],
+    ["English for Polish UI", "pl", "speech-service-check.en-US.mp3"],
   ])("connection check selects %s sample and sends it from the client", async (_label, sampleLocale, filename) => {
     const bytes = await readFile(fileURLToPath(new URL(`./fixtures/${filename}`, import.meta.url)));
     const requests = [];
@@ -155,6 +156,24 @@ describe("client-side note media preparation", () => {
       expect(error.code).toBe("speech_provider_direct_unreachable");
       expect(["browser", "desktop"]).toContain(error.platform);
       expect(error.message).not.toMatch(/token|model/i);
+    }
+  });
+
+  test("a failed speech request keeps the gateway's own reason in the error", async () => {
+    async function* parts() { yield new File(["audio"], "sample.mp3", { type: "audio/mpeg" }); }
+    try {
+      await transcribePreparedAudioParts(
+        { baseUrl: "https://speech.example/v1", modelId: "whisper-1", apiKey: "secret" },
+        parts(),
+        async () => new Response(
+          JSON.stringify({ error: { message: "分组 svip 下模型 whisper-1 无可用渠道", type: "new_api_error" } }),
+          { status: 503, headers: { "Content-Type": "application/json" } },
+        ),
+      );
+      throw new Error("Expected the speech request to fail.");
+    } catch (error) {
+      expect(error).not.toBeInstanceOf(SpeechProviderReachabilityError);
+      expect(error.message).toBe("HTTP 503: 分组 svip 下模型 whisper-1 无可用渠道");
     }
   });
 

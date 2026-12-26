@@ -45,8 +45,9 @@ const StubMutationObserver = class {
 globalThis.MutationObserver = StubMutationObserver;
 
 const { EdgeEverPluginHost, applyPluginMarkdownEdits } = await import("./plugin-host.ts");
+const { createMemoryCommunityRegistryStorage } = await import("./community-registry-store.ts");
 const { sha256Hex } = await import("./github-plugin-distribution.ts");
-const { withRepositoryMutationEvents } = await import("../repository-events.ts");
+const { subscribeRepositoryMutations, withRepositoryMutationEvents } = await import("../repository-events.ts");
 const { results: capabilityResults } = await import('./plugin-capabilities.fixture.mjs');
 
 afterAll(() => {
@@ -169,16 +170,79 @@ describe("EdgeEverPluginHost", () => {
       modes: ["light"],
       light: {
         "color.background": "#010203",
+        "color.codeBlockBackground": "#24283b",
+        "color.codeBlockText": "#c0caf5",
+        "editor.codeBlockHighlight": "dark",
         "color.accent": "#16a06e",
       },
     }, "https://example.com/theme/manifest.json");
 
     await host.setEnabled("org.edgeever.test-theme", true);
 
+    expect(styles.get("--edgeever-theme-code-block-background")).toBe("#24283b");
+    expect(styles.get("--edgeever-theme-code-block-text")).toBe("#c0caf5");
+    expect(globalThis.document.documentElement.dataset.edgeeverCodeHighlight).toBe("dark");
     expect(styles.get("--edgeever-theme-background")).toBe("#010203");
     expect(styles.get("--edgeever-theme-accent")).toBe("#16a06e");
     expect(globalThis.document.documentElement.dataset.edgeeverExtensionTheme).toBe("org.edgeever.test-theme");
+
+    await host.setEnabled("org.edgeever.test-theme", false);
+    expect(styles.has("--edgeever-theme-code-block-background")).toBe(false);
+    expect(styles.has("--edgeever-theme-code-block-text")).toBe(false);
+    expect(globalThis.document.documentElement.dataset.edgeeverCodeHighlight).toBeUndefined();
     await host.dispose();
+  });
+
+  test("hot-updates an active theme immediately and syncs themes across windows without running plugins", async () => {
+    const host = new EdgeEverPluginHost({ repository, scope: "test" });
+    const manifestUrl = "https://example.com/live-theme/manifest.json";
+    let version = "1.0.0";
+    let background = "#f1f5f9";
+    const originalFetch = stubWindow.fetch;
+    stubWindow.fetch = async () => new Response(JSON.stringify({
+      type: "theme",
+      id: "org.edgeever.live-theme",
+      name: "Live Theme",
+      version,
+      themeApiVersion: "1",
+      modes: ["light"],
+      light: { "color.background": background },
+    }), { status: 200, headers: { "content-type": "application/json" } });
+
+    try {
+      await host.installFromManifestUrl(manifestUrl);
+      await host.setEnabled("org.edgeever.live-theme", true);
+      expect(styles.get("--edgeever-theme-background")).toBe("#f1f5f9");
+      expect(host.getThemeState()).toEqual({
+        appearance: "light",
+        activeThemeId: "org.edgeever.live-theme",
+        applied: true,
+        tokens: { "color.background": "#f1f5f9" },
+      });
+
+      version = "1.1.0";
+      background = "#e2e8f0";
+      await host.installFromManifestUrl(manifestUrl);
+      expect(styles.get("--edgeever-theme-background")).toBe("#e2e8f0");
+      expect(host.getSnapshot().themeState.tokens["color.background"]).toBe("#e2e8f0");
+
+      const secondaryHost = new EdgeEverPluginHost({ repository, scope: "test" });
+      styles.clear();
+      const stopSync = secondaryHost.startThemeSync();
+      expect(styles.get("--edgeever-theme-background")).toBe("#e2e8f0");
+
+      await host.setEnabled("org.edgeever.live-theme", false);
+      const storageListener = eventListeners.get("storage");
+      storageListener?.({ key: "edgeever.extensions.active-theme.v1" });
+      expect(secondaryHost.getThemeState().activeThemeId).toBeNull();
+      expect(styles.has("--edgeever-theme-background")).toBe(false);
+
+      stopSync();
+      await secondaryHost.dispose();
+      await host.dispose();
+    } finally {
+      stubWindow.fetch = originalFetch;
+    }
   });
 
   test("loads a plugin and runs its registered command", async () => {
@@ -264,7 +328,7 @@ describe("EdgeEverPluginHost", () => {
     await host.dispose();
   });
 
-  test("installs a checksum-pinned marketplace package and removes its cache on uninstall", async () => {
+  test("installs checksum-pinned packages on HTTP, rejects tampering, and removes uninstalled caches", async () => {
     const manifest = {
       type: "plugin",
       id: "org.edgeever.marketplace-test",
@@ -313,13 +377,26 @@ describe("EdgeEverPluginHost", () => {
       },
     };
 
-    await host.installMarketplaceEntry(entry);
+    const originalCrypto = Object.getOwnPropertyDescriptor(globalThis, "crypto");
+    Object.defineProperty(globalThis, "crypto", { configurable: true, value: {} });
+    try {
+      await host.installMarketplaceEntry(entry);
 
-    expect(host.getSnapshot().extensions[0].source).toMatchObject({ kind: "marketplace", verified: true });
-    expect(packages.get(`${manifest.id}:${manifest.version}`)?.checksums.mainJs).toBe(entry.verification.checksums.mainJs);
-    await host.uninstall(manifest.id);
-    expect([...packages.keys()].some((key) => key.startsWith(`${manifest.id}:`))).toBe(false);
-    await host.dispose();
+      expect(host.getSnapshot().extensions[0].source).toMatchObject({ kind: "marketplace", verified: true });
+      expect(packages.get(`${manifest.id}:${manifest.version}`)?.checksums.mainJs).toBe(entry.verification.checksums.mainJs);
+      await host.uninstall(manifest.id);
+      expect([...packages.keys()].some((key) => key.startsWith(`${manifest.id}:`))).toBe(false);
+      const originalFetch = globalThis.window.fetch;
+      globalThis.window.fetch = async (input) => String(input).endsWith("/main.js")
+        ? new Response(`${mainJs} // tampered`)
+        : originalFetch(input);
+      await expect(host.installMarketplaceEntry(entry)).rejects.toThrow("mainJs does not match the marketplace verified checksum.");
+      expect(host.getSnapshot().extensions).toHaveLength(0);
+      expect(packages.size).toBe(0);
+    } finally {
+      Object.defineProperty(globalThis, "crypto", originalCrypto);
+      await host.dispose();
+    }
   });
 
   test("rolls back an enabled plugin when an update cannot activate", async () => {
@@ -649,6 +726,8 @@ describe("EdgeEverPluginHost", () => {
     };
     const repositoryWithEvents = withRepositoryMutationEvents({
       ...repository,
+      createMemo: async () => ({ memo: { ...updatedMemo, id: "plain-note" } }),
+      useTemplate: async () => ({ memo: { ...updatedMemo, id: "templated-note" } }),
       updateMemo: async () => ({ memo: updatedMemo, queued: true }),
       createTemplate: async () => ({ template: createdTemplate, queued: true }),
       updateResource: async () => ({ resource: updatedResource }),
@@ -686,6 +765,27 @@ describe("EdgeEverPluginHost", () => {
     await host.setEnabled("org.edgeever.events-other", true);
     await host.setSettingValue("org.edgeever.events", "mode", "weekly");
     await host.removeSettingValue("org.edgeever.events", "mode");
+
+    globalThis.edgeeverPluginCreatedNotes = [];
+    const repositoryOrigins = [];
+    const unsubscribe = subscribeRepositoryMutations("event-workspace", (event) => {
+      if (event.type === "note.created") repositoryOrigins.push(event.origin);
+    });
+    try {
+      await repositoryWithEvents.createMemo({ notebookId: "notebook-1" });
+      await host.runCommand("org.edgeever.events", "use-template");
+      const [plain, templated] = globalThis.edgeeverPluginCreatedNotes;
+      expect(globalThis.edgeeverPluginCreatedNotes).toHaveLength(2);
+      expect(Object.keys(plain)).toEqual(["note"]);
+      expect(plain.note.id).toBe("plain-note");
+      expect(plain.origin).toBeUndefined();
+      expect(templated.note.id).toBe("templated-note");
+      expect(templated.origin).toEqual({ kind: "template", templateId: "template-events" });
+      expect(templated.origin).not.toBe(repositoryOrigins[1]);
+    } finally {
+      unsubscribe();
+      delete globalThis.edgeeverPluginCreatedNotes;
+    }
 
     await repositoryWithEvents.updateMemo(updatedMemo, {});
     await repositoryWithEvents.createTemplate({ name: "Event template" });
@@ -782,6 +882,21 @@ describe("structured plugin note APIs", () => {
     ] })).rejects.toMatchObject({ code: "INVALID_STRUCTURED_EDIT" });
     expect(f.saves).toHaveLength(0);
     expect((await f.context.diagrams.get("note-1")).diagram.nodes[0].label).toBe("Root");
+  });
+
+  test("keeps the v1 plugin API shape without discarding v2 views on record edits", async () => {
+    const legacy = structured.parseTableDocument(tableMarkdown());
+    const views = [...structured.getTableViews(legacy), {
+      id: "new", name: "Named view", match: "all", filters: [{ fieldId: "name", operator: "neq", value: "Hidden" }], sorts: [],
+    }];
+    const f = setup(structured.serializeTableDocument(structured.saveTableViews(legacy, views)));
+    const read = await f.context.tables.get("note-1");
+    expect(read.table).toEqual(legacy);
+    const result = await f.context.tables.edit("note-1", { ...input(read), operations: [
+      { op: "update_record", recordId: "row", cells: { name: "Edited" } },
+    ] });
+    expect(result.table).toMatchObject({ schemaVersion: 1, records: [{ cells: { name: "Edited" } }] });
+    expect(structured.parseTableDocument(f.getMemo().contentMarkdown).views).toEqual(views);
   });
 
   test("applies table records and cells as one batch and rejects bad values atomically", async () => {
@@ -945,5 +1060,446 @@ describe("structured plugin note APIs", () => {
       await expect(f.context.notes.update("note-1", { contentMarkdown: "oops" })).rejects.toMatchObject({ code: "STRUCTURED_NOTE_REQUIRED" });
       expect(f.saves).toHaveLength(0);
     }
+  });
+});
+
+describe("EdgeEverPluginHost revocation enforcement", () => {
+  test("deactivates running revoked plugins and blocks re-enabling", async () => {
+    const registryStorage = createMemoryCommunityRegistryStorage();
+    const host = new EdgeEverPluginHost({ repository, scope: "revocation-live", communityRegistryStorage: registryStorage });
+    const id = "com.example.revoked-live";
+    host.installManifest({
+      type: "plugin",
+      id,
+      name: "Revoked Live",
+      version: "1.0.0",
+      apiVersion: "2",
+      settingsUi: "host",
+      entry: new URL("./plugin-capabilities.fixture.mjs", import.meta.url).href,
+    }, "https://example.org/manifest.json");
+
+    await host.setEnabled(id, true);
+    expect(host.getSnapshot().commands.some((command) => command.pluginId === id)).toBe(true);
+
+    const revocation = { id, reason: "Malicious behavior detected", revokedAt: "2026-12-02T00:00:00.000Z" };
+    await registryStorage.writeRevocations([revocation]);
+
+    const disabled = await host.enforceRevocations([revocation]);
+    expect(disabled).toEqual([id]);
+    expect(host.getSnapshot().commands.some((command) => command.pluginId === id)).toBe(false);
+    expect(host.getSnapshot().extensions.find((extension) => extension.manifest.id === id)).toMatchObject({
+      enabled: false,
+      error: expect.stringContaining("Malicious behavior detected"),
+    });
+
+    await expect(host.setEnabled(id, true)).rejects.toThrow("Malicious behavior detected");
+    expect(host.getSnapshot().extensions.find((extension) => extension.manifest.id === id)?.enabled).toBe(false);
+    await host.dispose();
+  });
+
+  test("disables previously enabled revoked plugins before activation on startup", async () => {
+    const registryStorage = createMemoryCommunityRegistryStorage();
+    const id = "com.example.revoked-startup";
+    const firstHost = new EdgeEverPluginHost({ repository, scope: "revocation-startup", communityRegistryStorage: registryStorage });
+    firstHost.installManifest({
+      type: "plugin",
+      id,
+      name: "Revoked Startup",
+      version: "1.0.0",
+      apiVersion: "2",
+      settingsUi: "host",
+      entry: new URL("./plugin-capabilities.fixture.mjs", import.meta.url).href,
+    }, "https://example.org/manifest.json");
+    await firstHost.setEnabled(id, true);
+    await firstHost.dispose();
+
+    await registryStorage.writeRevocations([
+      { id, reason: "Supply chain compromise", revokedAt: "2026-12-02T00:00:00.000Z" },
+    ]);
+
+    const nextHost = new EdgeEverPluginHost({ repository, scope: "revocation-startup", communityRegistryStorage: registryStorage });
+    await nextHost.activateEnabled();
+    expect(nextHost.getSnapshot().commands.some((command) => command.pluginId === id)).toBe(false);
+    expect(nextHost.getSnapshot().extensions.find((extension) => extension.manifest.id === id)).toMatchObject({
+      enabled: false,
+      error: expect.stringContaining("Supply chain compromise"),
+    });
+    await nextHost.dispose();
+  });
+
+  test("deactivates revoked themes and prevents re-enabling them", async () => {
+    const registryStorage = createMemoryCommunityRegistryStorage();
+    const host = new EdgeEverPluginHost({ repository, scope: "revocation-theme", communityRegistryStorage: registryStorage });
+    const id = "com.example.revoked-theme";
+    host.installManifest({
+      type: "theme",
+      id,
+      name: "Revoked Theme",
+      version: "1.0.0",
+      themeApiVersion: "1",
+      modes: ["light"],
+      light: {
+        "color.background": "#ffffff",
+      },
+    }, "https://example.org/theme.json");
+
+    await host.setEnabled(id, true);
+    expect(host.getSnapshot().activeThemeId).toBe(id);
+    expect(styles.get("--edgeever-theme-background")).toBe("#ffffff");
+
+    const revocation = { id, reason: "External CSS tracking", revokedAt: "2026-12-02T00:00:00.000Z" };
+    await registryStorage.writeRevocations([revocation]);
+
+    const disabled = await host.enforceRevocations([revocation]);
+    expect(disabled).toEqual([id]);
+    expect(host.getSnapshot().activeThemeId).toBeNull();
+    expect(styles.has("--edgeever-theme-background")).toBe(false);
+    expect(host.getSnapshot().extensions.find((extension) => extension.manifest.id === id)).toMatchObject({
+      enabled: false,
+      error: expect.stringContaining("External CSS tracking"),
+    });
+
+    await expect(host.setEnabled(id, true)).rejects.toThrow("External CSS tracking");
+    expect(host.getSnapshot().activeThemeId).toBeNull();
+    await host.dispose();
+  });
+
+  test("registers sidebar items with badge updates, notifications, editor hooks, and fast task note queries", async () => {
+    const taskMemo = {
+      id: "memo-task-1",
+      notebookId: "nb-1",
+      title: "Task Note",
+      excerpt: "- [ ] Ship",
+      tags: ["work"],
+      isPinned: false,
+      isDeleted: false,
+      createdAt: "2026-12-01T00:00:00Z",
+      updatedAt: "2026-12-10T00:00:00Z",
+      revision: 1,
+      contentHash: "hash-task-1",
+      contentMarkdown: "- [ ] Ship [due:: 2026-12-12 10:00]",
+      contentText: "Ship",
+      contentJson: { type: "doc", content: [{ type: "taskList", content: [{ type: "taskItem", attrs: { checked: false } }] }] },
+    };
+    const host = new EdgeEverPluginHost({
+      scope: "host-extensions",
+      repository: {
+        listTodoMemos: async () => ({ memos: [taskMemo] }),
+        listMemos: async () => { throw new Error("should use listTodoMemos fast path"); },
+        getMemo: async () => ({ memo: taskMemo }),
+      },
+    });
+    const notifications = [];
+    const dismissedPlugins = [];
+    host.setNotificationAdapter({
+      permission: () => "granted",
+      requestPermission: () => "granted",
+      send: (pluginId, input) => {
+        notifications.push({ pluginId, input });
+        return { systemShown: true, bannerShown: true };
+      },
+      dismissForPlugin: (pluginId) => dismissedPlugins.push(pluginId),
+    });
+
+    const disposers = [];
+    const context = host.createContext({ id: "org.edgeever.tasks", permissions: ["notes:read", "editor:write", "ui:commands", "ui:navigation", "ui:notices"] }, disposers);
+
+    // 1. Sidebar item + badge updates
+    let sidebarClicks = 0;
+    const handle = context.ui.sidebar.registerItem({
+      id: "tasks",
+      label: "Tasks",
+      icon: "list-todo",
+      badge: 3,
+      badgeTone: "default",
+      onClick: () => { sidebarClicks += 1; },
+    });
+    expect(host.getSnapshot().sidebarItems).toEqual([{
+      pluginId: "org.edgeever.tasks",
+      id: "tasks",
+      label: "Tasks",
+      icon: "list-todo",
+      badge: 3,
+      badgeTone: "default",
+      active: false,
+    }]);
+    handle.update({ badge: 2, badgeTone: "danger", active: true });
+    expect(host.getSnapshot().sidebarItems[0]).toMatchObject({ badge: 2, badgeTone: "danger", active: true });
+    await host.runSidebarItem("org.edgeever.tasks", "tasks");
+    expect(sidebarClicks).toBe(1);
+    const second = context.ui.sidebar.registerItem({ id: "tasks-2", label: "Second", onClick: () => {} });
+    expect(() => context.ui.sidebar.registerItem({ id: "tasks-3", label: "Third", onClick: () => {} })).toThrow(/at most 2/);
+    second.dispose();
+
+    // 2. Notifications
+    expect(await context.ui.notifications.permission()).toBe("granted");
+    const notifResult = await context.ui.notifications.send({
+      title: "Task Reminder",
+      body: "Ship release",
+      noteId: "memo-task-1",
+      actions: [{ id: "open", label: "Open", variant: "primary" }],
+    });
+    expect(notifResult).toEqual({ systemShown: true, bannerShown: true });
+    expect(notifications[0]).toMatchObject({
+      pluginId: "org.edgeever.tasks",
+      input: { title: "Task Reminder", body: "Ship release", noteId: "memo-task-1" },
+    });
+
+    // 3. Editor actions & inline field handlers
+    let editorRuns = 0;
+    const clickedFields = [];
+    context.editor.registerAction({
+      id: "edit-task",
+      title: "Edit task",
+      icon: "calendar-clock",
+      scope: "task-item",
+      run: () => { editorRuns += 1; },
+    });
+    context.editor.registerInlineFieldAction({
+      id: "task-fields",
+      keys: ["due", "remind"],
+      onClick: (info) => { clickedFields.push(info); },
+    });
+    expect(host.getSnapshot().editorActions).toEqual([{
+      pluginId: "org.edgeever.tasks",
+      id: "edit-task",
+      title: "Edit task",
+      icon: "calendar-clock",
+      scope: "task-item",
+    }]);
+    expect(host.hasInlineFieldAction("DUE")).toBe(true);
+    expect(host.hasInlineFieldAction("unknown")).toBe(false);
+    await host.runEditorAction("org.edgeever.tasks", "edit-task");
+    expect(editorRuns).toBe(1);
+    expect(await host.triggerInlineFieldAction({ key: "DUE", value: "2026-12-12 10:00", noteId: "memo-task-1" })).toBe(true);
+    expect(clickedFields).toEqual([{ key: "due", value: "2026-12-12 10:00", noteId: "memo-task-1" }]);
+
+    // 4. Fast task note query
+    const queried = await context.notes.queryContent({ hasTaskItems: true });
+    expect(queried.totalCount).toBe(1);
+    expect(queried.notes.map((n) => n.id)).toEqual(["memo-task-1"]);
+
+    // Cleanup removes sidebar items & editor hooks
+    for (const dispose of disposers.reverse()) dispose();
+    expect(host.getSnapshot().sidebarItems).toEqual([]);
+    expect(host.getSnapshot().editorActions).toEqual([]);
+    expect(host.hasInlineFieldAction("due")).toBe(false);
+    await host.dispose();
+  });
+
+  test("validates and delegates ui.openNotebook and ui.openTag navigation", async () => {
+    const host = new EdgeEverPluginHost({
+      repository: {
+        listNotebooks: async () => ({ notebooks: [{ id: "nb-ops", name: "Ops" }] }),
+      },
+      scope: "test-navigation-scope",
+    });
+    const navigatedNotebooks = [];
+    const navigatedTags = [];
+    host.setNavigationAdapter({
+      openNote: () => {},
+      openNotebook: (id) => navigatedNotebooks.push(id),
+      openTag: (tag) => navigatedTags.push(tag),
+    });
+
+    const disposers = [];
+    const context = host.createContext({
+      type: "plugin",
+      id: "org.edgeever.nav-test",
+      name: "Nav Test",
+      version: "1.0.0",
+      apiVersion: "2",
+      settingsUi: "host",
+      entry: "./main.js",
+      permissions: ["ui:navigation"],
+    }, disposers);
+
+    await context.ui.openNotebook("nb-ops");
+    await context.ui.openTag("#待整理");
+    expect(navigatedNotebooks).toEqual(["nb-ops"]);
+    expect(navigatedTags).toEqual(["待整理"]);
+    await expect(context.ui.openNotebook("missing-nb")).rejects.toThrow("Notebook not found");
+    await expect(context.ui.openTag("   ")).rejects.toThrow("Tag name is invalid");
+    await host.dispose();
+  });
+
+  test("preserves workspace presentation on panels and delegates host.openPanel", async () => {
+    const host = new EdgeEverPluginHost({
+      repository: {},
+      scope: "test-workspace-panel-scope",
+    });
+    const opened = [];
+    host.setPanelAdapter({
+      openPanel(pluginId, panelId, options) {
+        opened.push({ pluginId, panelId, options });
+      },
+    });
+    const disposers = [];
+    const context = host.createContext({
+      type: "plugin",
+      id: "org.edgeever.ops-portal",
+      name: "Ops Portal",
+      version: "1.0.0",
+      apiVersion: "2",
+      settingsUi: "host",
+      entry: "./main.js",
+      permissions: ["ui:navigation", "ui:panels"],
+    }, disposers);
+
+    const sidebarItem = context.ui.sidebar.registerItem({
+      id: "dashboard",
+      label: "Dashboard",
+      icon: "layout-grid",
+      active: true,
+      onClick: () => context.ui.panels.open("ops-portal"),
+    });
+    expect(host.getSnapshot().sidebarItems).toEqual([{
+      pluginId: "org.edgeever.ops-portal",
+      id: "dashboard",
+      label: "Dashboard",
+      icon: "layout-grid",
+      badge: null,
+      badgeTone: "default",
+      active: true,
+    }]);
+
+    context.ui.panels.register({
+      id: "ops-portal",
+      title: "Ops Portal",
+      purpose: "dashboard",
+      presentation: "workspace",
+      mount() {},
+    });
+    expect(host.getSnapshot().panels).toEqual([{
+      pluginId: "org.edgeever.ops-portal",
+      id: "ops-portal",
+      title: "Ops Portal",
+      purpose: "dashboard",
+      presentation: "workspace",
+    }]);
+
+    await host.runSidebarItem("org.edgeever.ops-portal", "dashboard");
+    await host.openPanel("org.edgeever.ops-portal", "ops-portal", { state: { tab: "wan" } });
+    expect(opened).toEqual([
+      { pluginId: "org.edgeever.ops-portal", panelId: "ops-portal", options: { state: null } },
+      { pluginId: "org.edgeever.ops-portal", panelId: "ops-portal", options: { state: { tab: "wan" } } },
+    ]);
+
+    sidebarItem.update({ active: false });
+    expect(host.getSnapshot().sidebarItems[0]?.active).toBe(false);
+    await host.dispose();
+  });
+
+  test("registers, opens, mounts, and cleans up custom plugin sidebar views", async () => {
+    const repository = {
+      getMemo: async (id) => ({ memo: { id, notebookId: "nb-1", isDeleted: false } }),
+    };
+    const host = new EdgeEverPluginHost({ repository, scope: "test-sidebar-view-scope" });
+    const events = [];
+    const openedNotes = [];
+    host.setSidebarViewAdapter({
+      openSidebarView: (pluginId, viewId) => {
+        events.push({ type: "open", pluginId, viewId });
+      },
+      closeSidebarView: () => {
+        events.push({ type: "close" });
+      },
+    });
+    host.setNavigationAdapter({
+      openNote: (noteId, notebookId, options) => {
+        openedNotes.push({ noteId, notebookId, options });
+      },
+    });
+
+    const disposers = [];
+    const context = host.createContext({
+      type: "plugin",
+      id: "org.edgeever.project-hub",
+      name: "Project Hub",
+      version: "1.0.0",
+      apiVersion: "2",
+      settingsUi: "host",
+      entry: "./main.js",
+      permissions: ["ui:navigation", "ui:panels"],
+    }, disposers);
+
+    let mountedCount = 0;
+    let cleanedUpCount = 0;
+    let closedFromMount = 0;
+    const disposeView = context.ui.sidebar.registerView({
+      id: "workbench",
+      title: "Project Hub",
+      icon: "layout-grid",
+      mount(container, ctx) {
+        mountedCount += 1;
+        container.textContent = "sidebar-mounted";
+        ctx.close();
+        return () => {
+          cleanedUpCount += 1;
+        };
+      },
+    });
+
+    expect(host.getSnapshot().sidebarViews).toEqual([{
+      pluginId: "org.edgeever.project-hub",
+      id: "workbench",
+      title: "Project Hub",
+      icon: "layout-grid",
+      layout: "two-column",
+    }]);
+
+    expect(() => context.ui.sidebar.registerView({
+      id: "second",
+      title: "Second",
+      mount() {},
+    })).toThrow(/at most 1/);
+
+    await context.ui.sidebar.openView("workbench");
+    await context.ui.sidebar.closeView();
+    expect(events).toEqual([
+      { type: "open", pluginId: "org.edgeever.project-hub", viewId: "workbench" },
+      { type: "close" },
+    ]);
+
+    const fakeContainer = { textContent: "" };
+    const unmount = await host.mountSidebarView(
+      "org.edgeever.project-hub",
+      "workbench",
+      fakeContainer,
+      () => { closedFromMount += 1; },
+    );
+    expect(mountedCount).toBe(1);
+    expect(fakeContainer.textContent).toBe("sidebar-mounted");
+    expect(closedFromMount).toBe(1);
+
+    await context.ui.openNote("memo-1");
+    await context.ui.openNote("memo-1", { search: "gantt", exitSidebarView: true });
+    expect(openedNotes).toEqual([
+      { noteId: "memo-1", notebookId: "nb-1", options: undefined },
+      { noteId: "memo-1", notebookId: "nb-1", options: { search: "gantt", exitSidebarView: true } },
+    ]);
+
+    disposeView();
+    expect(cleanedUpCount).toBe(1);
+    expect(host.getSnapshot().sidebarViews).toEqual([]);
+    unmount();
+
+    const disposeThreeCol = context.ui.sidebar.registerView({
+      id: "three-col",
+      title: "Three Column",
+      layout: "three-column",
+      mount() {},
+    });
+    expect(host.getSnapshot().sidebarViews[0]?.layout).toBe("three-column");
+    disposeThreeCol();
+
+    expect(() => context.ui.sidebar.registerView({
+      id: "bad-layout",
+      title: "Bad Layout",
+      layout: "four-column",
+      mount() {},
+    })).toThrow(/Unsupported plugin sidebar view layout/);
+
+    await host.dispose();
   });
 });

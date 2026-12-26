@@ -2,7 +2,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { getClientDisplaySizeParts } from "@edgeever/shared";
 import type { DeploymentMetadata } from "@edgeever/shared/deployment-metadata";
-import { Activity, CircleCheck, CircleX, Cloud, Copy, ExternalLink, Info, LoaderCircle, MonitorSmartphone, RefreshCw, RotateCcw } from "lucide-react";
+import { Activity, CircleCheck, CircleX, Cloud, Copy, ExternalLink, Info, LoaderCircle, MonitorSmartphone, RefreshCw, RotateCcw, TriangleAlert } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { ClipboardCopyNotice } from "@/components/ClipboardCopyNotice";
 import { Button } from "@/components/ui/button";
@@ -22,6 +22,7 @@ import {
 import { formatSystemInfoClipboard } from "@/lib/system-info-clipboard";
 import { cn } from "@/lib/utils";
 import { DesktopUpdateProgress } from "@/components/DesktopUpdateProgress";
+import { LegalNoticeSection } from "@/components/settings/LegalNoticeSection";
 import { getReleaseTagForVersion, isClientAheadOfInstance } from "@/lib/version-check";
 
 export type SystemInfoItem = {
@@ -34,7 +35,7 @@ export type SystemInfoItem = {
   breakAll?: boolean;
 };
 
-type InstanceSystemDiagnostics = Pick<InstanceHealth, "build" | "buildCreatedAt" | "buildProvenance" | "containerImageSource" | "deployment" | "deploymentVersionCreatedAt" | "migration" | "objectStorageProvider" | "storage"> & {
+type InstanceSystemDiagnostics = Pick<InstanceHealth, "build" | "buildCreatedAt" | "buildProvenance" | "cloudName" | "containerImageSource" | "deployment" | "deploymentVersionCreatedAt" | "edition" | "migration" | "objectStorageProvider" | "storage"> & {
   runtime?: string | null;
 };
 
@@ -87,7 +88,7 @@ const formatInstanceTimestamp = (value: string | null | undefined, language: str
     : null;
 
 const getContainerImageSourceTranslationKey = (source: string | null | undefined) => {
-  if (source === "official-ghcr" || source === "official-cn-mirror" || source === "custom") return source;
+  if (source === "official-ghcr" || source === "custom") return source;
   return "unknown";
 };
 
@@ -144,6 +145,12 @@ const getWebSystemInfoGroups = (
   const instanceUrl = clientKind === "desktopApp"
     ? (diagnostics.instanceUrl ?? getConfiguredDesktopApiBaseUrl()).trim()
     : "";
+  const clientRuntime = diagnostics.clientRuntime;
+  const architecture = clientRuntime?.architecture;
+  const hasMacArchitectureName = clientRuntime?.desktopPlatform === "darwin" && (architecture === "arm64" || architecture === "x64");
+  const architectureName = hasMacArchitectureName
+    ? t(`systemInfo.macArchitecture.${architecture}`)
+    : architecture ?? t("systemInfo.unknown");
 
   return [
     {
@@ -157,6 +164,12 @@ const getWebSystemInfoGroups = (
               value: instanceUrl,
               colSpan: "full" as const,
               localOnly: true,
+            }]
+          : []),
+        ...(diagnostics.instance?.edition === "cloud"
+          ? [{
+              label: t("systemInfo.serviceEdition"),
+              value: diagnostics.instance.cloudName?.trim() || "EdgeEver Cloud",
             }]
           : []),
         {
@@ -246,9 +259,11 @@ const getWebSystemInfoGroups = (
           value: diagnostics.clientRuntime?.deviceModel ?? t("systemInfo.unknown"),
         },
         {
-          label: t("systemInfo.architecture"),
-          value: diagnostics.clientRuntime?.architecture ?? t("systemInfo.unknown"),
-          mono: true,
+          label: t("systemInfo.clientArchitecture"),
+          value: clientRuntime?.runningUnderRosetta
+            ? t("systemInfo.architectureUnderRosetta", { architecture: architectureName })
+            : architectureName,
+          mono: !hasMacArchitectureName,
         },
         {
           label: t("systemInfo.runtimeEngine"),
@@ -450,9 +465,11 @@ export const SystemInfoPanel = ({ active = true }: { active?: boolean }) => {
     clientRuntimeQuery.data?.appVersion ?? __EDGEEVER_APP_VERSION__,
     release?.version,
   );
-  const clientAheadHint = t(
-    `systemInfo.clientAheadOfInstanceByPlatform.${resolveDeploymentPlatform(healthQuery.data?.health?.runtime)}`,
-  );
+  const isManagedCloudInstance = healthQuery.data?.health?.edition === "cloud";
+  const managedCloudDisplayName = healthQuery.data?.health?.cloudName?.trim() || "EdgeEver Cloud";
+  const clientAheadHint = isManagedCloudInstance
+    ? t("systemInfo.clientAheadOfCloudInstance")
+    : t(`systemInfo.clientAheadOfInstanceByPlatform.${resolveDeploymentPlatform(healthQuery.data?.health?.runtime)}`);
   const desktopUpdateState = desktopUpdateStatusQuery.data?.state ?? "idle";
   const desktopAutoUpdateSupported = clientRuntimeQuery.data?.autoUpdateSupported !== false;
   const desktopUpdateDownloadLabel = t(desktopUpdateStatusQuery.data?.progress?.percent === 100
@@ -536,8 +553,16 @@ export const SystemInfoPanel = ({ active = true }: { active?: boolean }) => {
                       ? <MonitorSmartphone className="h-3.5 w-3.5" />
                       : <Activity className="h-3.5 w-3.5" />}
                 </div>
-                <div className="min-w-0">
+                <div className="flex min-w-0 items-center gap-2">
                   <h3 id={headingId} className="text-xs font-semibold text-slate-800">{group.title}</h3>
+                  {isCloud && isManagedCloudInstance ? (
+                    <span
+                      data-cloud-edition-badge="true"
+                      className="inline-flex shrink-0 items-center rounded-full border border-slate-200 bg-slate-100/90 px-2 py-0.5 text-[10px] font-medium leading-none text-slate-700 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200"
+                    >
+                      {managedCloudDisplayName}
+                    </span>
+                  ) : null}
                 </div>
               </div>
               {isClient && desktopAvailable && desktopAutoUpdateSupported ? (
@@ -630,6 +655,12 @@ export const SystemInfoPanel = ({ active = true }: { active?: boolean }) => {
               </div>
             ) : null}
             <div className="rounded-lg border border-slate-200/80 bg-card p-3 sm:p-3.5">
+              {isClient && clientRuntimeQuery.data?.runningUnderRosetta ? (
+                <p className="mb-3 flex items-start gap-2 rounded-md bg-amber-50 px-2.5 py-2 text-xs leading-5 text-amber-900" role="status">
+                  <TriangleAlert aria-hidden="true" className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+                  <span>{t("systemInfo.macArchitectureMismatch")}</span>
+                </p>
+              ) : null}
               <dl className="grid grid-cols-2 gap-x-4 gap-y-2.5 sm:grid-cols-3 sm:gap-x-5">
                 {group.items.map((item) => (
                   <div
@@ -639,7 +670,7 @@ export const SystemInfoPanel = ({ active = true }: { active?: boolean }) => {
                     <dt className="truncate text-xs font-normal text-slate-400">{item.label}</dt>
                     <dd className="mt-0.5 flex min-w-0 items-center gap-1.5">
                       {item.status === "connected" ? (
-                        <span className="inline-block h-1.5 w-1.5 shrink-0 rounded-full bg-slate-950" />
+                        <span className="inline-block h-1.5 w-1.5 shrink-0 rounded-full bg-emerald-500" />
                       ) : item.status === "connecting" ? (
                         <span className="inline-block h-1.5 w-1.5 shrink-0 rounded-full bg-amber-500 animate-pulse" />
                       ) : item.status === "failed" ? (
@@ -667,6 +698,7 @@ export const SystemInfoPanel = ({ active = true }: { active?: boolean }) => {
           </section>
         );
       })}
+      <LegalNoticeSection />
       {copyState !== "idle" ? (
         <ClipboardCopyNotice status={copyState}>
           {t(copyState === "copied" ? "systemInfo.copySucceeded" : "systemInfo.copyFailed")}

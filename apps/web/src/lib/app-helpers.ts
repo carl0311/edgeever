@@ -1,17 +1,93 @@
+import { compareMemoTitleOrder } from "@edgeever/shared/memo-title";
 import type { MemoSummary, Notebook } from "@edgeever/shared";
 import { DEFAULT_MEMO_TITLE } from "@edgeever/shared";
 import { getMobileNotebookSearchVisibleIds } from "@edgeever/shared/mobile-ui";
 import type { MemoFilterMode, MemoSortMode } from "@edgeever/client";
 import { buildNotebookTree, type NotebookNode, type NotebookNodeComparator } from "./utils";
+import type { NotebookSortMode } from "./app-preferences";
 import * as React from "react";
 import type { TFunction } from "i18next";
 
+export {
+  DEFAULT_DESKTOP_FOCUS_WIDTH,
+  DEFAULT_MEMO_LIST_WIDTH_PX,
+  DEFAULT_NOTEBOOK_SIDEBAR_WIDTH_PX,
+  DESKTOP_FOCUS_MODE_STORAGE_KEY,
+  DESKTOP_FOCUS_WIDTH_STORAGE_KEY,
+  DESKTOP_READING_PROTECTION_STORAGE_KEY,
+  EDITOR_CONTENT_ALIGNMENT_STORAGE_KEY,
+  EDITOR_LOCAL_SAVE_DELAY_MS,
+  EDITOR_OUTLINE_COLLAPSED_STORAGE_KEY,
+  EDITOR_PHONE_PREVIEW_FOLLOW_STORAGE_KEY,
+  EDITOR_PHONE_PREVIEW_STORAGE_KEY,
+  EDITOR_TOOLBAR_EXPANDED_STORAGE_KEY,
+  IMAGE_COMPRESSION_STORAGE_KEY,
+  MAX_MEMO_LIST_WIDTH_PX,
+  MAX_NOTEBOOK_SIDEBAR_WIDTH_PX,
+  MEMO_LIST_DENSITY_STORAGE_KEY,
+  MEMO_LIST_WIDTH_STORAGE_KEY,
+  MEMO_SORT_STORAGE_KEY,
+  MIN_EDITOR_WIDTH_PX,
+  MIN_MEMO_LIST_WIDTH_PX,
+  MIN_NOTEBOOK_SIDEBAR_WIDTH_PX,
+  NOTEBOOK_SECTION_COLLAPSED_STORAGE_KEY,
+  NOTEBOOK_SIDEBAR_COLLAPSED_STORAGE_KEY,
+  NOTEBOOK_SIDEBAR_WIDTH_STORAGE_KEY,
+  NOTEBOOK_SORT_STORAGE_KEY,
+  NOTEBOOK_TREE_COLLAPSED_IDS_STORAGE_KEY,
+  clampMemoListWidth,
+  clampNotebookSidebarWidth,
+  getEditorPaneWidths,
+  getMaxMemoListWidthForViewport,
+  getMemoFilterOptions,
+  getMemoSortOptions,
+  getNotebookSortOptions,
+  normalizeDesktopFocusWidth,
+  readCompactMemoDescriptionPreference,
+  readDesktopFocusModePreference,
+  readDesktopFocusWidthPreference,
+  readDesktopReadingProtectionPreference,
+  readEditorContentAlignmentPreference,
+  readEditorOutlineCollapsedPreference,
+  readEditorPhonePreviewFollowPreference,
+  readEditorPhonePreviewPreference,
+  readEditorToolbarExpandedPreference,
+  readImageCompressionPreference,
+  readMemoListDensityPreference,
+  readMemoListWidthPreference,
+  readMemoSortPreference,
+  readNotebookSectionCollapsedPreference,
+  readNotebookSidebarCollapsedPreference,
+  readNotebookSidebarWidthPreference,
+  readNotebookSortPreference,
+  readNotebookTreeCollapsedIdsPreference,
+  writeCompactMemoDescriptionPreference,
+  writeDesktopFocusModePreference,
+  writeDesktopFocusWidthPreference,
+  writeDesktopReadingProtectionPreference,
+  writeEditorContentAlignmentPreference,
+  writeEditorOutlineCollapsedPreference,
+  writeEditorPhonePreviewFollowPreference,
+  writeEditorPhonePreviewPreference,
+  writeEditorToolbarExpandedPreference,
+  writeImageCompressionPreference,
+  writeMemoListDensityPreference,
+  writeMemoListWidthPreference,
+  writeMemoSortPreference,
+  writeNotebookSectionCollapsedPreference,
+  writeNotebookSidebarCollapsedPreference,
+  writeNotebookSidebarWidthPreference,
+  writeNotebookSortPreference,
+  writeNotebookTreeCollapsedIdsPreference,
+  type DesktopFocusWidth,
+  type EditorContentAlignment,
+  type MemoListDensity,
+  type NotebookSortMode,
+} from "./app-preferences";
+
 export type Pane = "notebooks" | "memos" | "editor";
-export type MemoView = "notebook" | "trash";
+export type MemoView = "notebook" | "trash" | "shared";
 export type { MemoFilterMode, MemoSortMode } from "@edgeever/client";
-export type NotebookSortMode = "custom" | "name-asc" | "memo-count-desc" | "updated-desc";
-export type EditorContentAlignment = "start" | "center";
-export type MemoListDensity = "preview" | "compact";
 export type ShortcutAction =
   | "createMemo"
   | "createNotebook"
@@ -26,10 +102,18 @@ export type ShortcutAction =
   | "toggleReadingProtection"
   | "toggleEditorMode"
   | "toggleOutline"
-  | "toggleSidebar";
+  | "toggleSidebar"
+  | "toggleMenuBar"
+  | "focusTitle"
+  | "focusBody";
 export type ShortcutBinding = {
   key: string;
+  // Defaults and shortcuts saved before Control and Command were stored apart.
+  // True means the platform primary modifier: Command on Apple, Control elsewhere.
+  // A recorded shortcut also sets ctrl and meta, and those exact keys win.
   ctrlOrMeta: boolean;
+  ctrl?: boolean;
+  meta?: boolean;
   shift: boolean;
   alt: boolean;
 };
@@ -138,73 +222,35 @@ export const filterNotebookTree = (nodes: NotebookNode[], search: string): Noteb
 export { buildNotebookTree, type NotebookNode };
 export { DEFAULT_MEMO_TITLE };
 
-export const IMAGE_COMPRESSION_STORAGE_KEY = "edgeever.imageCompressionEnabled";
-export const DESKTOP_FOCUS_MODE_STORAGE_KEY = "edgeever.desktopFocusMode";
-export const NOTEBOOK_SIDEBAR_COLLAPSED_STORAGE_KEY = "edgeever.notebookSidebarCollapsed";
-export const NOTEBOOK_SIDEBAR_WIDTH_STORAGE_KEY = "edgeever.notebookSidebarWidth";
-export const DESKTOP_READING_PROTECTION_STORAGE_KEY = "edgeever.desktopReadingProtection";
-export const EDITOR_OUTLINE_COLLAPSED_STORAGE_KEY = "edgeever.editorOutlineCollapsed";
-export const EDITOR_CONTENT_ALIGNMENT_STORAGE_KEY = "edgeever.editorContentAlignment";
-export const EDITOR_TOOLBAR_EXPANDED_STORAGE_KEY = "edgeever.editorToolbarExpanded";
-export const EDITOR_PHONE_PREVIEW_STORAGE_KEY = "edgeever.editor.phonePreviewOpen";
-export const EDITOR_PHONE_PREVIEW_FOLLOW_STORAGE_KEY = "edgeever.editor.phonePreviewFollow";
-export const MEMO_LIST_DENSITY_STORAGE_KEY = "edgeever.memoListDensity";
-export const MEMO_LIST_WIDTH_STORAGE_KEY = "edgeever.memoListWidth";
-export const NOTEBOOK_SORT_STORAGE_KEY = "edgeever.notebookSort";
-export const NOTEBOOK_TREE_COLLAPSED_IDS_STORAGE_KEY = "edgeever.notebookTreeCollapsedIds:v1";
 export const SHORTCUT_SETTINGS_STORAGE_KEY = "edgeever.shortcutSettings";
-export const DEFAULT_MEMO_LIST_WIDTH_PX = 360;
-export const MIN_MEMO_LIST_WIDTH_PX = 300;
-export const MAX_MEMO_LIST_WIDTH_PX = 800;
-export const MIN_EDITOR_WIDTH_PX = 640;
-export const DEFAULT_NOTEBOOK_SIDEBAR_WIDTH_PX = 240;
-export const MIN_NOTEBOOK_SIDEBAR_WIDTH_PX = 180;
-export const MAX_NOTEBOOK_SIDEBAR_WIDTH_PX = 420;
-export const EDITOR_LOCAL_SAVE_DELAY_MS = 1_200;
-
 export const MEMO_DRAG_MIME = "application/x-edgeever-memos";
 export const NOTEBOOK_DRAG_MIME = "application/x-edgeever-notebook";
 
-export const getMemoSortOptions = (t: TFunction): Array<{ value: MemoSortMode; label: string }> => [
-  { value: "updated-desc", label: t("options.memoSort.updatedDesc") },
-  { value: "created-desc", label: t("options.memoSort.createdDesc") },
-  { value: "title-asc", label: t("options.memoSort.titleAsc") },
-];
-
-const NOTEBOOK_SORT_VALUES: NotebookSortMode[] = ["custom", "name-asc", "memo-count-desc", "updated-desc"];
-
-export const getNotebookSortOptions = (t: TFunction): Array<{ value: NotebookSortMode; label: string }> => [
-  { value: "custom", label: t("options.notebookSort.custom") },
-  { value: "name-asc", label: t("options.notebookSort.nameAsc") },
-  { value: "memo-count-desc", label: t("options.notebookSort.memoCountDesc") },
-  { value: "updated-desc", label: t("options.notebookSort.updatedDesc") },
-];
-
-export const getMemoFilterOptions = (t: TFunction): Array<{ value: MemoFilterMode; label: string }> => [
-  { value: "all", label: t("options.memoFilter.all") },
-  { value: "pinned", label: t("options.memoFilter.pinned") },
-  { value: "tagged", label: t("options.memoFilter.tagged") },
-  { value: "untagged", label: t("options.memoFilter.untagged") },
-];
-
 export const getShortcutActionOptions = (
-  t: TFunction
-): Array<{ value: ShortcutAction; label: string }> => [
-  { value: "createMemo", label: t("shortcuts.actions.createMemo.label") },
-  { value: "createNotebook", label: t("shortcuts.actions.createNotebook.label") },
-  { value: "focusSearch", label: t("shortcuts.actions.focusSearch.label") },
-  { value: "focusGlobalSearch", label: t("shortcuts.actions.focusGlobalSearch.label") },
-  { value: "focusReplace", label: t("shortcuts.actions.focusReplace.label") },
-  { value: "openQuickSwitcher", label: t("shortcuts.actions.openQuickSwitcher.label") },
-  { value: "openPreviousMemo", label: t("shortcuts.actions.openPreviousMemo.label") },
-  { value: "openNextMemo", label: t("shortcuts.actions.openNextMemo.label") },
-  { value: "openAiAssistant", label: t("shortcuts.actions.openAiAssistant.label") },
-  { value: "saveAndSync", label: t("shortcuts.actions.saveAndSync.label") },
-  { value: "toggleReadingProtection", label: t("shortcuts.actions.toggleReadingProtection.label") },
-  { value: "toggleEditorMode", label: t("shortcuts.actions.toggleEditorMode.label") },
-  { value: "toggleOutline", label: t("shortcuts.actions.toggleOutline.label") },
-  { value: "toggleSidebar", label: t("shortcuts.actions.toggleSidebar.label") },
-];
+  t: TFunction,
+  options?: { includeMenuBar?: boolean },
+): Array<{ value: ShortcutAction; label: string }> => {
+  const items: Array<{ value: ShortcutAction; label: string }> = [
+    { value: "createMemo", label: t("shortcuts.actions.createMemo.label") },
+    { value: "createNotebook", label: t("shortcuts.actions.createNotebook.label") },
+    { value: "focusSearch", label: t("shortcuts.actions.focusSearch.label") },
+    { value: "focusGlobalSearch", label: t("shortcuts.actions.focusGlobalSearch.label") },
+    { value: "focusReplace", label: t("shortcuts.actions.focusReplace.label") },
+    { value: "openQuickSwitcher", label: t("shortcuts.actions.openQuickSwitcher.label") },
+    { value: "openPreviousMemo", label: t("shortcuts.actions.openPreviousMemo.label") },
+    { value: "openNextMemo", label: t("shortcuts.actions.openNextMemo.label") },
+    { value: "openAiAssistant", label: t("shortcuts.actions.openAiAssistant.label") },
+    { value: "saveAndSync", label: t("shortcuts.actions.saveAndSync.label") },
+    { value: "toggleReadingProtection", label: t("shortcuts.actions.toggleReadingProtection.label") },
+    { value: "toggleEditorMode", label: t("shortcuts.actions.toggleEditorMode.label") },
+    { value: "toggleOutline", label: t("shortcuts.actions.toggleOutline.label") },
+    { value: "toggleSidebar", label: t("shortcuts.actions.toggleSidebar.label") },
+    { value: "toggleMenuBar", label: t("shortcuts.actions.toggleMenuBar.label") },
+    { value: "focusTitle", label: t("shortcuts.actions.focusTitle.label") },
+    { value: "focusBody", label: t("shortcuts.actions.focusBody.label") },
+  ];
+  return options?.includeMenuBar === false ? items.filter((item) => item.value !== "toggleMenuBar") : items;
+};
 
 export const DEFAULT_SHORTCUT_SETTINGS: ShortcutSettings = {
   createMemo: { key: "n", ctrlOrMeta: true, shift: false, alt: false },
@@ -221,7 +267,19 @@ export const DEFAULT_SHORTCUT_SETTINGS: ShortcutSettings = {
   toggleEditorMode: { key: "/", ctrlOrMeta: true, shift: false, alt: false },
   toggleOutline: { key: "1", ctrlOrMeta: true, shift: true, alt: false },
   toggleSidebar: { key: "\\", ctrlOrMeta: true, shift: false, alt: false },
+  toggleMenuBar: { key: "0", ctrlOrMeta: false, ctrl: false, meta: false, shift: false, alt: true },
+  focusTitle: { key: "t", ctrlOrMeta: true, shift: false, alt: true },
+  focusBody: { key: "b", ctrlOrMeta: true, shift: false, alt: true },
 };
+
+// Linux desktops and ChromeOS open a terminal with Ctrl+Alt+T, so the title
+// shortcut adds Shift there. Other platforms keep Primary+Alt+T.
+const LINUX_FOCUS_TITLE_SHORTCUT: ShortcutBinding = { key: "t", ctrlOrMeta: true, shift: true, alt: true };
+
+export const getDefaultShortcutSettings = (platform = readShortcutPlatform()): ShortcutSettings =>
+  /linux|cros/i.test(platform) && !/android/i.test(platform)
+    ? { ...DEFAULT_SHORTCUT_SETTINGS, focusTitle: LINUX_FOCUS_TITLE_SHORTCUT }
+    : DEFAULT_SHORTCUT_SETTINGS;
 
 const LEGACY_READING_PROTECTION_SHORTCUT: ShortcutBinding = {
   key: "l",
@@ -249,6 +307,9 @@ const SHORTCUT_ACTION_VALUES: ShortcutAction[] = [
   "toggleEditorMode",
   "toggleOutline",
   "toggleSidebar",
+  "toggleMenuBar",
+  "focusTitle",
+  "focusBody",
 ];
 
 export const isDefaultMemoTitle = (title: string | null | undefined) => title?.trim() === DEFAULT_MEMO_TITLE;
@@ -285,268 +346,6 @@ export const getActiveBlockValue = (editor: any): string => {
   return "paragraph";
 };
 
-export const readImageCompressionPreference = () => {
-  try {
-    return window.localStorage.getItem(IMAGE_COMPRESSION_STORAGE_KEY) !== "false";
-  } catch {
-    return true;
-  }
-};
-
-export const writeImageCompressionPreference = (enabled: boolean) => {
-  try {
-    window.localStorage.setItem(IMAGE_COMPRESSION_STORAGE_KEY, enabled ? "true" : "false");
-  } catch {
-    // Local storage can be unavailable in private or restricted browser contexts.
-  }
-};
-
-export const readDesktopFocusModePreference = () => {
-  try {
-    return window.localStorage.getItem(DESKTOP_FOCUS_MODE_STORAGE_KEY) === "true";
-  } catch {
-    return false;
-  }
-};
-
-export const writeDesktopFocusModePreference = (enabled: boolean) => {
-  try {
-    window.localStorage.setItem(DESKTOP_FOCUS_MODE_STORAGE_KEY, enabled ? "true" : "false");
-  } catch {
-    // Local storage can be unavailable in private or restricted browser contexts.
-  }
-};
-
-export const readNotebookSidebarCollapsedPreference = () => {
-  try {
-    return window.localStorage.getItem(NOTEBOOK_SIDEBAR_COLLAPSED_STORAGE_KEY) === "true";
-  } catch {
-    return false;
-  }
-};
-
-export const writeNotebookSidebarCollapsedPreference = (collapsed: boolean) => {
-  try {
-    window.localStorage.setItem(NOTEBOOK_SIDEBAR_COLLAPSED_STORAGE_KEY, collapsed ? "true" : "false");
-  } catch {
-    // Local storage can be unavailable in private or restricted browser contexts.
-  }
-};
-
-export const clampNotebookSidebarWidth = (width: number) =>
-  Math.min(MAX_NOTEBOOK_SIDEBAR_WIDTH_PX, Math.max(MIN_NOTEBOOK_SIDEBAR_WIDTH_PX, Math.round(width)));
-
-export const readNotebookSidebarWidthPreference = () => {
-  try {
-    const storedWidth = window.localStorage.getItem(NOTEBOOK_SIDEBAR_WIDTH_STORAGE_KEY);
-    if (storedWidth === null) return DEFAULT_NOTEBOOK_SIDEBAR_WIDTH_PX;
-    const width = Number(storedWidth);
-    return Number.isFinite(width) ? clampNotebookSidebarWidth(width) : DEFAULT_NOTEBOOK_SIDEBAR_WIDTH_PX;
-  } catch {
-    return DEFAULT_NOTEBOOK_SIDEBAR_WIDTH_PX;
-  }
-};
-
-export const writeNotebookSidebarWidthPreference = (width: number) => {
-  try {
-    window.localStorage.setItem(NOTEBOOK_SIDEBAR_WIDTH_STORAGE_KEY, String(clampNotebookSidebarWidth(width)));
-  } catch {
-    // Local storage can be unavailable in private or restricted browser contexts.
-  }
-};
-
-export const readDesktopReadingProtectionPreference = () => {
-  try {
-    return window.localStorage.getItem(DESKTOP_READING_PROTECTION_STORAGE_KEY) === "true";
-  } catch {
-    return false;
-  }
-};
-
-export const writeDesktopReadingProtectionPreference = (enabled: boolean) => {
-  try {
-    window.localStorage.setItem(DESKTOP_READING_PROTECTION_STORAGE_KEY, enabled ? "true" : "false");
-  } catch {
-    // Local storage can be unavailable in private or restricted browser contexts.
-  }
-};
-
-export const readEditorOutlineCollapsedPreference = (options?: { defaultCollapsed?: boolean }) => {
-  try {
-    const value = window.localStorage.getItem(EDITOR_OUTLINE_COLLAPSED_STORAGE_KEY);
-    if (value === "false") return false;
-    if (value === "true") return true;
-    return options?.defaultCollapsed ?? true;
-  } catch {
-    return options?.defaultCollapsed ?? true;
-  }
-};
-
-export const writeEditorOutlineCollapsedPreference = (collapsed: boolean) => {
-  try {
-    window.localStorage.setItem(EDITOR_OUTLINE_COLLAPSED_STORAGE_KEY, collapsed ? "true" : "false");
-  } catch {
-    // Local storage can be unavailable in private or restricted browser contexts.
-  }
-};
-
-export const readEditorContentAlignmentPreference = (): EditorContentAlignment => {
-  try {
-    return window.localStorage.getItem(EDITOR_CONTENT_ALIGNMENT_STORAGE_KEY) === "center" ? "center" : "start";
-  } catch {
-    return "start";
-  }
-};
-
-export const writeEditorContentAlignmentPreference = (alignment: EditorContentAlignment) => {
-  try {
-    window.localStorage.setItem(EDITOR_CONTENT_ALIGNMENT_STORAGE_KEY, alignment);
-  } catch {
-    // Local storage can be unavailable in private or restricted browser contexts.
-  }
-};
-
-export const readEditorToolbarExpandedPreference = () => {
-  try {
-    return window.localStorage.getItem(EDITOR_TOOLBAR_EXPANDED_STORAGE_KEY) === "true";
-  } catch {
-    return false;
-  }
-};
-
-export const writeEditorToolbarExpandedPreference = (expanded: boolean) => {
-  try {
-    window.localStorage.setItem(EDITOR_TOOLBAR_EXPANDED_STORAGE_KEY, expanded ? "true" : "false");
-  } catch {
-    // Local storage can be unavailable in private or restricted browser contexts.
-  }
-};
-
-export const readEditorPhonePreviewPreference = () => {
-  try {
-    return window.localStorage.getItem(EDITOR_PHONE_PREVIEW_STORAGE_KEY) === "true";
-  } catch {
-    return false;
-  }
-};
-
-export const writeEditorPhonePreviewPreference = (enabled: boolean) => {
-  try {
-    window.localStorage.setItem(EDITOR_PHONE_PREVIEW_STORAGE_KEY, enabled ? "true" : "false");
-  } catch {
-    // Local storage can be unavailable in private or restricted browser contexts.
-  }
-};
-
-export const readEditorPhonePreviewFollowPreference = () => {
-  try {
-    return window.localStorage.getItem(EDITOR_PHONE_PREVIEW_FOLLOW_STORAGE_KEY) !== "false";
-  } catch {
-    return true;
-  }
-};
-
-export const writeEditorPhonePreviewFollowPreference = (enabled: boolean) => {
-  try {
-    window.localStorage.setItem(EDITOR_PHONE_PREVIEW_FOLLOW_STORAGE_KEY, enabled ? "true" : "false");
-  } catch {
-    // Local storage can be unavailable in private or restricted browser contexts.
-  }
-};
-
-export const readMemoListDensityPreference = (): MemoListDensity => {
-  try {
-    const density = window.localStorage.getItem(MEMO_LIST_DENSITY_STORAGE_KEY);
-    return density === "compact" ? "compact" : "preview";
-  } catch {
-    return "preview";
-  }
-};
-
-export const writeMemoListDensityPreference = (density: MemoListDensity) => {
-  try {
-    window.localStorage.setItem(MEMO_LIST_DENSITY_STORAGE_KEY, density);
-  } catch {
-    // Local storage can be unavailable in private or restricted browser contexts.
-  }
-};
-
-export const clampMemoListWidth = (width: number) =>
-  Math.min(MAX_MEMO_LIST_WIDTH_PX, Math.max(MIN_MEMO_LIST_WIDTH_PX, Math.round(width)));
-
-export const getMaxMemoListWidthForViewport = (
-  viewportWidth: number,
-  notebookSidebarWidth: number,
-) => Math.min(MAX_MEMO_LIST_WIDTH_PX, Math.max(0, viewportWidth - notebookSidebarWidth - MIN_EDITOR_WIDTH_PX));
-
-/** Reserve the editor and a usable list on compact three-pane desktops.
- * Keep the saved preferences intact when the window temporarily gets smaller.
- */
-export const getEditorPaneWidths = (viewportWidth: number, sidebarWidth: number, listWidth: number) => {
-  const sidebar = Math.min(sidebarWidth, Math.max(0, viewportWidth - MIN_EDITOR_WIDTH_PX - 180));
-  const maximum = getMaxMemoListWidthForViewport(viewportWidth, sidebar);
-  const minimum = Math.min(MIN_MEMO_LIST_WIDTH_PX, maximum);
-  return { sidebar, minimum, maximum, list: Math.min(maximum, Math.max(minimum, listWidth)) };
-};
-
-export const readMemoListWidthPreference = () => {
-  try {
-    const storedWidth = window.localStorage.getItem(MEMO_LIST_WIDTH_STORAGE_KEY);
-    if (storedWidth === null) return DEFAULT_MEMO_LIST_WIDTH_PX;
-    const width = Number(storedWidth);
-    return Number.isFinite(width) ? clampMemoListWidth(width) : DEFAULT_MEMO_LIST_WIDTH_PX;
-  } catch {
-    return DEFAULT_MEMO_LIST_WIDTH_PX;
-  }
-};
-
-export const writeMemoListWidthPreference = (width: number) => {
-  try {
-    window.localStorage.setItem(MEMO_LIST_WIDTH_STORAGE_KEY, String(clampMemoListWidth(width)));
-  } catch {
-    // Local storage can be unavailable in private or restricted browser contexts.
-  }
-};
-
-export const readNotebookSortPreference = (): NotebookSortMode => {
-  try {
-    const sortMode = window.localStorage.getItem(NOTEBOOK_SORT_STORAGE_KEY);
-    return NOTEBOOK_SORT_VALUES.includes(sortMode as NotebookSortMode) ? (sortMode as NotebookSortMode) : "name-asc";
-  } catch {
-    return "name-asc";
-  }
-};
-
-export const writeNotebookSortPreference = (sortMode: NotebookSortMode) => {
-  try {
-    window.localStorage.setItem(NOTEBOOK_SORT_STORAGE_KEY, sortMode);
-  } catch {
-    // Local storage can be unavailable in private or restricted browser contexts.
-  }
-};
-
-export const readNotebookTreeCollapsedIdsPreference = () => {
-  try {
-    const value: unknown = JSON.parse(window.localStorage.getItem(NOTEBOOK_TREE_COLLAPSED_IDS_STORAGE_KEY) ?? "[]");
-
-    if (!Array.isArray(value)) {
-      return new Set<string>();
-    }
-
-    return new Set(value.filter((notebookId): notebookId is string => typeof notebookId === "string" && notebookId.length > 0));
-  } catch {
-    return new Set<string>();
-  }
-};
-
-export const writeNotebookTreeCollapsedIdsPreference = (notebookIds: Iterable<string>) => {
-  try {
-    window.localStorage.setItem(NOTEBOOK_TREE_COLLAPSED_IDS_STORAGE_KEY, JSON.stringify(Array.from(new Set(notebookIds))));
-  } catch {
-    // Local storage can be unavailable in private or restricted browser contexts.
-  }
-};
-
 export const normalizeShortcutKey = (key: string) => {
   if (key === " ") {
     return "space";
@@ -555,40 +354,85 @@ export const normalizeShortcutKey = (key: string) => {
   return key.toLowerCase();
 };
 
+const readShortcutPlatform = () => {
+  if (typeof window !== "undefined" && window.navigator?.platform) return window.navigator.platform;
+  if (typeof navigator !== "undefined" && navigator.platform) return navigator.platform;
+  return "";
+};
+
+export const isAppleShortcutPlatform = (platform = readShortcutPlatform()) =>
+  /mac|iphone|ipad|ipod/i.test(platform);
+
+// Recorded ctrl/meta describe the keys the user pressed. Older ctrlOrMeta
+// bindings follow the modifier the settings screen drew for this platform.
+export const resolvedShortcutModifiers = (
+  binding: Pick<ShortcutBinding, "ctrlOrMeta" | "ctrl" | "meta">,
+  platform = readShortcutPlatform(),
+) => {
+  if (typeof binding.ctrl === "boolean" || typeof binding.meta === "boolean") {
+    return { ctrl: binding.ctrl === true, meta: binding.meta === true };
+  }
+
+  if (binding.ctrlOrMeta && isAppleShortcutPlatform(platform)) {
+    return { ctrl: false, meta: true };
+  }
+
+  if (binding.ctrlOrMeta) {
+    return { ctrl: true, meta: false };
+  }
+
+  return { ctrl: false, meta: false };
+};
+
+export const isPrimaryModifierPressed = (
+  event: { ctrlKey?: boolean; metaKey?: boolean },
+  platform = readShortcutPlatform(),
+) => {
+  const ctrl = event.ctrlKey === true;
+  const meta = event.metaKey === true;
+  return isAppleShortcutPlatform(platform) ? meta && !ctrl : ctrl && !meta;
+};
+
 const isShortcutBinding = (value: unknown): value is ShortcutBinding => {
+  if (!value || typeof value !== "object") return false;
   const binding = value as ShortcutBinding;
+  const splitModifiers = typeof binding.ctrl === "boolean" && typeof binding.meta === "boolean";
   return (
-    Boolean(binding) &&
     typeof binding.key === "string" &&
     binding.key.trim().length > 0 &&
-    typeof binding.ctrlOrMeta === "boolean" &&
+    (typeof binding.ctrlOrMeta === "boolean" || splitModifiers) &&
     typeof binding.shift === "boolean" &&
     typeof binding.alt === "boolean"
   );
 };
 
 export const readShortcutSettingsPreference = (): ShortcutSettings => {
+  const defaults = getDefaultShortcutSettings();
   try {
     const rawValue = window.localStorage.getItem(SHORTCUT_SETTINGS_STORAGE_KEY);
     if (!rawValue) {
-      return DEFAULT_SHORTCUT_SETTINGS;
+      return defaults;
     }
 
     const parsedValue = JSON.parse(rawValue) as Partial<ShortcutSettings>;
     return SHORTCUT_ACTION_VALUES.reduce<ShortcutSettings>((settings, action) => {
       const storedBinding = parsedValue[action];
       const normalizedBinding = isShortcutBinding(storedBinding)
-        ? { ...storedBinding, key: normalizeShortcutKey(storedBinding.key) }
-        : DEFAULT_SHORTCUT_SETTINGS[action];
+        ? {
+            ...storedBinding,
+            key: normalizeShortcutKey(storedBinding.key),
+            ctrlOrMeta: typeof storedBinding.ctrlOrMeta === "boolean" ? storedBinding.ctrlOrMeta : false,
+          }
+        : defaults[action];
       const binding = action === "toggleReadingProtection"
         && shortcutBindingsEqual(normalizedBinding, LEGACY_READING_PROTECTION_SHORTCUT)
-          ? DEFAULT_SHORTCUT_SETTINGS.toggleReadingProtection
+          ? defaults.toggleReadingProtection
           : normalizedBinding;
 
       return { ...settings, [action]: binding };
-    }, { ...DEFAULT_SHORTCUT_SETTINGS });
+    }, { ...defaults });
   } catch {
-    return DEFAULT_SHORTCUT_SETTINGS;
+    return defaults;
   }
 };
 
@@ -600,21 +444,41 @@ export const writeShortcutSettingsPreference = (settings: ShortcutSettings) => {
   }
 };
 
-export const formatShortcutBinding = (binding: ShortcutBinding) => {
-  const isMac = /mac|iphone|ipad|ipod/i.test(window.navigator.platform);
+export const formatShortcutBinding = (binding: ShortcutBinding, platform = readShortcutPlatform()) => {
+  const apple = isAppleShortcutPlatform(platform);
+  const modifiers = resolvedShortcutModifiers(binding, platform);
   const parts = [
-    binding.ctrlOrMeta ? (isMac ? "⌘" : "Ctrl") : null,
-    binding.alt ? (isMac ? "⌥" : "Alt") : null,
-    binding.shift ? (isMac ? "⇧" : "Shift") : null,
+    modifiers.ctrl ? (apple ? "⌃" : "Ctrl") : null,
+    modifiers.meta ? (apple ? "⌘" : "Meta") : null,
+    binding.alt ? (apple ? "⌥" : "Alt") : null,
+    binding.shift ? (apple ? "⇧" : "Shift") : null,
     binding.key === "space" ? "Space" : binding.key.length === 1 ? binding.key.toUpperCase() : binding.key,
   ].filter(Boolean);
 
-  return parts.join(isMac ? "" : " + ");
+  return parts.join(apple ? "" : " + ");
 };
 
-export const shortcutBindingFromKeyboardEvent = (event: KeyboardEvent): ShortcutBinding | null => {
+type ShortcutKeyEvent = {
+  key: string;
+  code?: string;
+  ctrlKey: boolean;
+  metaKey: boolean;
+  altKey: boolean;
+  shiftKey: boolean;
+};
+
+export const shortcutBindingFromKeyboardEvent = (
+  event: ShortcutKeyEvent,
+  platform = readShortcutPlatform(),
+): ShortcutBinding | null => {
   const digitKey = typeof event.code === "string" ? /^Digit([0-9])$/.exec(event.code)?.[1] : undefined;
-  const key = digitKey ?? normalizeShortcutKey(event.key);
+  // On Apple keyboards Option rewrites the key value (⌘⌥T reports "†"), so
+  // read the physical letter there, as the shortcut recorder does. Elsewhere
+  // Ctrl+Alt is AltGr and must keep typing its character.
+  const optionLetterKey = event.altKey && isAppleShortcutPlatform(platform) && !/^[a-z]$/i.test(event.key) && typeof event.code === "string"
+    ? /^Key([A-Z])$/.exec(event.code)?.[1]?.toLowerCase()
+    : undefined;
+  const key = digitKey ?? optionLetterKey ?? normalizeShortcutKey(event.key);
 
   if (["control", "meta", "shift", "alt", "escape"].includes(key)) {
     return null;
@@ -626,17 +490,27 @@ export const shortcutBindingFromKeyboardEvent = (event: KeyboardEvent): Shortcut
 
   return {
     key,
-    ctrlOrMeta: event.ctrlKey || event.metaKey,
+    ctrlOrMeta: isPrimaryModifierPressed(event, platform),
+    ctrl: event.ctrlKey,
+    meta: event.metaKey,
     shift: event.shiftKey,
     alt: event.altKey,
   };
 };
 
-export const shortcutBindingsEqual = (first: ShortcutBinding, second: ShortcutBinding) =>
-  first.key === second.key &&
-  first.ctrlOrMeta === second.ctrlOrMeta &&
-  first.shift === second.shift &&
-  first.alt === second.alt;
+export const shortcutBindingsEqual = (
+  first: ShortcutBinding,
+  second: ShortcutBinding,
+  platform = readShortcutPlatform(),
+) => {
+  const firstModifiers = resolvedShortcutModifiers(first, platform);
+  const secondModifiers = resolvedShortcutModifiers(second, platform);
+  return first.key === second.key &&
+    firstModifiers.ctrl === secondModifiers.ctrl &&
+    firstModifiers.meta === secondModifiers.meta &&
+    first.shift === second.shift &&
+    first.alt === second.alt;
+};
 
 // The sidebar shortcut only acts when the sidebar can be seen: Focus Mode hides
 // it, so toggling there would change a persisted state without any feedback.
@@ -645,16 +519,23 @@ export const canToggleNotebookSidebar = ({ isDesktop, focusModeActive }: {
   focusModeActive: boolean;
 }) => isDesktop && !focusModeActive;
 
-export const getShortcutActionForEvent = (event: KeyboardEvent, settings: ShortcutSettings): ShortcutAction | null => {
-  const eventBinding = shortcutBindingFromKeyboardEvent(event);
+export const getShortcutActionForEvent = (
+  event: ShortcutKeyEvent,
+  settings: ShortcutSettings,
+  platform = readShortcutPlatform(),
+  options?: { includeMenuBar?: boolean },
+): ShortcutAction | null => {
+  const eventBinding = shortcutBindingFromKeyboardEvent(event, platform);
 
   if (!eventBinding) {
     return null;
   }
 
   return SHORTCUT_ACTION_VALUES.find((action) =>
-    shortcutBindingsEqual(settings[action], eventBinding) ||
-    (SHORTCUT_ALIASES[action] ?? []).some((binding) => shortcutBindingsEqual(binding, eventBinding))
+    (action !== "toggleMenuBar" || options?.includeMenuBar === true) && (
+      shortcutBindingsEqual(settings[action], eventBinding, platform) ||
+      (SHORTCUT_ALIASES[action] ?? []).some((binding) => shortcutBindingsEqual(binding, eventBinding, platform))
+    )
   ) ?? null;
 };
 
@@ -707,21 +588,20 @@ export const sortMemos = (memos: MemoSummary[], sortMode: MemoSortMode, prioriti
       return first.isPinned ? -1 : 1;
     }
 
-    if (sortMode === "title-asc") {
-      const titleCompare = getMemoTitle(first.title).localeCompare(getMemoTitle(second.title), "zh-CN", {
-        numeric: true,
-        sensitivity: "base",
-      });
-
-      if (titleCompare !== 0) {
-        return titleCompare;
-      }
-
-      return compareDateDesc(first.updatedAt, second.updatedAt);
+    if (sortMode === "title-asc" || sortMode === "title-desc") {
+      return compareMemoTitleOrder(first, second, sortMode);
     }
 
     if (sortMode === "created-desc") {
       return compareDateDesc(first.createdAt, second.createdAt);
+    }
+
+    if (sortMode === "created-asc") {
+      return compareDateDesc(second.createdAt, first.createdAt);
+    }
+
+    if (sortMode === "updated-asc") {
+      return compareDateDesc(second.updatedAt, first.updatedAt);
     }
 
     return compareDateDesc(first.updatedAt, second.updatedAt);

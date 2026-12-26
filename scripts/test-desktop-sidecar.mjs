@@ -5,9 +5,10 @@ import { createInterface } from "node:readline";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { docToMarkdown, docToText, markdownToDoc, mergeMemoDocs } from "../packages/shared/src/content.ts";
 import { createDefaultDiagramDocument, getDiagramSummary, serializeDiagramDocument } from "../packages/shared/src/diagram.ts";
 import { createDefaultInfographicDocument, getInfographicSummary, serializeInfographicDocument } from "../packages/shared/src/infographic.ts";
-import { createDefaultTableDocument, getTableSummary, serializeTableDocument } from "../packages/shared/src/table.ts";
+import { createDefaultTableDocument, getTableSummary, serializeTableDocument, parseTableDocument, updateTableCell, tableFallbackMarkdown } from "../packages/shared/src/table.ts";
 
 const sidecarPath = process.env.EDGE_EVER_SIDECAR_PATH ?? join(process.cwd(), "crates/desktop-sidecar/target/debug/edgeever-sidecar");
 const migrationsPath = process.env.EDGE_EVER_MIGRATIONS_PATH ?? join(process.cwd(), "migrations");
@@ -117,6 +118,163 @@ await request("sync.apply", {
 });
 inbox = (await request("notebook.list")).notebooks.find((notebook) => notebook.id === "ws_1_inbox");
 assert.ok(inbox, "sidecar should keep the workspace inbox even when its remote slug was renamed");
+const rowPage = { tableId: "table-1072", recordId: "record-1072" };
+const linked = { ...remoteMemo("page-1072"), tags: ["Row"], rowPage, contentMarkdown: "preserved body" };
+await applyRemoteMemo({ ...linked, rowPage: undefined });
+const initialLink = await request("memo.rowPage", rowPage);
+assert.equal(initialLink.id, null);
+await request("sync.apply", {
+  cacheRowPageSince: initialLink.observedChange,
+  changes: [{ entityType: "memo", operation: "upsert", entityId: linked.id, memo: { ...linked, contentMarkdown: "" } }],
+});
+assert.equal((await request("memo.rowPage", rowPage)).id, linked.id);
+const reopened = (await request("memo.get", { memoId: linked.id })).memo;
+assert.deepEqual(reopened.rowPage, rowPage);
+assert.equal(reopened.contentMarkdown, linked.contentMarkdown);
+const rowList = async (options) => (await request("memo.list", {
+  scope: "all-notes", hideRowPages: true, ...options,
+})).memos.find(item => item.id === linked.id);
+assert.ok(await rowList({}));
+const tableDoc = createDefaultTableDocument();
+tableDoc.fields[0].page = true;
+const sourceTable = { ...remoteMemo(rowPage.tableId), contentMarkdown: serializeTableDocument(tableDoc) };
+await applyRemoteMemo(sourceTable);
+assert.equal(await rowList({}), undefined);
+assert.equal(await rowList({ notebookId: inbox.id }), undefined);
+assert.equal((await rowList({ hideRowPages: false })).rowSource.id, sourceTable.id);
+assert.equal((await rowList({ q: "page-1072" })).rowSource.id, sourceTable.id);
+assert.equal((await rowList({ tag: "Row" })).rowSource.id, sourceTable.id);
+await applyRemoteMemo({ ...linked, isDeleted: true });
+assert.equal((await rowList({ trash: true })).rowSource.id, sourceTable.id);
+await applyRemoteMemo(linked);
+tableDoc.fields[0].page = false;
+await applyRemoteMemo({ ...sourceTable, contentMarkdown: serializeTableDocument(tableDoc) });
+assert.equal((await rowList({})).id, linked.id);
+assert.equal((await request("memo.rowPage", rowPage)).id, linked.id);
+await applyRemoteMemo(sourceTable);
+assert.equal(await rowList({}), undefined);
+await applyRemoteMemo({ ...sourceTable, isDeleted: true });
+assert.ok(await rowList({}));
+await applyRemoteMemo(sourceTable);
+assert.equal(await rowList({}), undefined);
+await applyRemoteMemo({ ...linked, rowPage: undefined });
+assert.ok(await rowList({}));
+assert.equal((await request("memo.rowPage", rowPage)).id, null);
+assert.equal((await request("memo.get", { memoId: linked.id })).memo.contentMarkdown, linked.contentMarkdown);
+await assert.rejects(request("sync.apply", {
+  cacheRowPageSince: initialLink.observedChange,
+  changes: [{ entityType: "memo", operation: "upsert", entityId: linked.id, memo: linked }],
+}), /row_page_changed/);
+assert.equal((await request("memo.rowPage", rowPage)).id, null);
+for (const linkedPage of [undefined, rowPage]) {
+  const base = { ...remoteMemo(linkedPage ? "linked-ack" : "plain-ack"), rowPage: linkedPage };
+  const read = async () => (await request("memo.get", { memoId: base.id })).memo;
+  const queued = async () => (await request("sync.outbox.list", { limit: 200, includeConflicts: true })).items.find(item => item.entityId === base.id);
+  const edit = async (contentMarkdown) => {
+    const current = await read();
+    await request("memo.update", {
+      memoId: base.id, title: base.title, tags: [], contentMarkdown, contentText: contentMarkdown,
+      expectedRevision: current.revision, expectedContentHash: current.contentHash,
+    });
+    return queued();
+  };
+  const ack = (item, remoteMemo, adoptCloud = false) =>
+    request("sync.outbox.ack", { id: item.id, version: item.version, remoteMemo, adoptCloud, expectedRowPage: item.rowPage ?? null });
+  await applyRemoteMemo(base);
+  const first = await edit("local conflict");
+  await request("sync.outbox.fail", { id: first.id, version: first.version, conflict: true, error: "conflict" });
+  const cloud = { ...base, contentMarkdown: "cloud", contentHash: "cloud", revision: 5 };
+  await applyRemoteMemo(cloud);
+  assert.equal((await read()).contentMarkdown, "local conflict");
+  const changed = await edit("later edit");
+  const scoped = await request("sync.outbox.list", { entityId: base.id, includeConflicts: true });
+  assert.deepEqual(scoped.items, [changed]);
+  await assert.rejects(request("sync.apply", {
+    adoptCloud: true,
+    changes: [{ entityType: "memo", operation: "upsert", entityId: base.id, memo: cloud }],
+  }), /changed during acknowledgement/);
+  await assert.rejects(ack(first, cloud, true), /changed during acknowledgement/);
+  assert.deepEqual(await queued(), changed);
+  await assert.rejects(ack(changed, { ...cloud, excerpt: null }, true), /excerpt/);
+  assert.deepEqual(await queued(), changed);
+  assert.equal((await read()).contentMarkdown, "later edit");
+  if (linkedPage) {
+    for (const scope of [{ entityId: base.id }, {}]) {
+      const snapshot = await request("sync.outbox.list", { ...scope, limit: 200, includeConflicts: true });
+      const conflict = snapshot.items.find(item => item.id === changed.id);
+      assert.deepEqual(conflict.rowPage, linkedPage);
+      await applyRemoteMemo({ ...cloud, rowPage: undefined });
+      await assert.rejects(ack(conflict, cloud, true), /changed during acknowledgement/);
+      await assert.rejects(request("sync.outbox.discard", {
+        id: conflict.id, version: conflict.version, expectedMemoId: base.id, expectedRowPage: conflict.rowPage,
+      }), /changed before it was discarded/);
+      assert.equal((await read()).rowPage, undefined);
+      assert.equal((await read()).contentMarkdown, "later edit");
+      const { rowPage: previousPage, ...expectedQueue } = conflict;
+      assert.deepEqual(await queued(), expectedQueue);
+      await applyRemoteMemo(cloud);
+    }
+  }
+  await ack(changed, cloud, true);
+  assert.equal((await read()).contentMarkdown, "cloud");
+  assert.equal(await queued(), undefined);
+  const upload = await edit("upload");
+  assert.equal(upload.payload.expectedRevision, 5);
+  const successor = await edit("successor");
+  await ack(upload, { ...cloud, revision: 6, contentMarkdown: "upload", contentHash: "upload" });
+  assert.equal((await read()).contentMarkdown, "successor");
+  assert.equal((await queued()).payload.expectedRevision, 6);
+  await applyRemoteMemo({ ...cloud, rowPage: undefined });
+  assert.equal((await read()).rowPage, undefined);
+  assert.equal((await read()).contentMarkdown, "successor");
+  const confirmed = await ack(successor, { ...cloud, revision: 7, contentMarkdown: "successor", contentHash: "successor" });
+  assert.equal(confirmed.memo.rowPage, undefined);
+  assert.equal((await read()).revision, 7);
+  assert.equal((await read()).rowPage, undefined, "an in-flight update cannot reattach a detached row");
+  assert.equal(await queued(), undefined);
+  if (linkedPage) continue;
+  const discard404 = (item) => request("sync.outbox.discard", {
+    id: item.id, version: item.version, expectedMemoId: item.entityId,
+    expectedMemoMissing: item.memoMissing === true, expectedRowPage: item.rowPage ?? null,
+  });
+  const draft = await edit("before purge");
+  await request("sync.outbox.fail", { id: draft.id, version: draft.version, conflict: true, error: "conflict" });
+  const stale = await queued();
+  const latest = await edit("newer draft");
+  await assert.rejects(discard404(stale), /changed before it was discarded/);
+  assert.deepEqual(await queued(), latest);
+  assert.equal((await read()).contentMarkdown, "newer draft");
+  await request("sync.apply", { changes: [{ entityType: "memo", entityId: base.id, operation: "delete" }] });
+  assert.equal((await request("memo.get", { memoId: base.id, includeDeleted: true })).memo.isDeleted, true);
+  const db = new Database(join(dataDir, "edgeever.sqlite"));
+  db.run("CREATE TEMP TABLE saved_memo AS SELECT * FROM memos WHERE id=?", [base.id]);
+  db.run("CREATE TEMP TABLE saved_body AS SELECT * FROM memo_contents WHERE memo_id=?", [base.id]);
+  const present = await queued();
+  assert.equal(present.memoMissing, undefined);
+  await request("memo.delete", { memoId: base.id, permanent: true });
+  const items = async () => (await request("sync.outbox.list", { entityId: base.id, includeConflicts: true })).items;
+  const [missing, deletion] = await items();
+  assert.deepEqual(missing, { ...present, memoMissing: true });
+  assert.equal(deletion.kind, "memo.delete");
+  await assert.rejects(discard404(present), /changed before it was discarded/);
+  await assert.rejects(discard404({ ...missing, entityId: "different" }), /changed before it was discarded/);
+  await assert.rejects(ack(missing, cloud, true), /changed during acknowledgement/);
+  await applyRemoteMemo(cloud);
+  assert.deepEqual(await items(), [missing, deletion]);
+  db.run("INSERT INTO memos SELECT * FROM saved_memo");
+  db.run("INSERT INTO memo_contents SELECT * FROM saved_body");
+  await assert.rejects(discard404(missing), /changed before it was discarded/);
+  assert.deepEqual(await items(), [present, deletion]);
+  assert.equal((await request("memo.get", { memoId: base.id, includeDeleted: true })).memo.contentMarkdown, "newer draft");
+  db.run("PRAGMA foreign_keys=ON");
+  db.run("DELETE FROM memos WHERE id=?", [base.id]);
+  db.close();
+  const [refreshed] = await items();
+  assert.deepEqual(refreshed, missing);
+  await discard404(refreshed);
+  assert.deepEqual(await items(), [deletion]);
+  await request("sync.outbox.discard", { id: deletion.id });
+}
 const cancelledImport = (await request("memo.create", {
   notebookId: inbox.id, title: "Failed screenshot import", contentMarkdown: "", tags: [],
 })).memo;
@@ -190,6 +348,31 @@ assert.equal(search.memos[0].structuredTable, false, "an ordinary note is not a 
 assert.equal(Object.hasOwn(search.memos[0], "diagramPreview"), false);
 assert.equal(Object.hasOwn(search.memos[0], "tablePreview"), false);
 assert.equal(Object.hasOwn(search.memos[0], "contentMarkdown"), false, "list rows must not include the document payload");
+
+// #751: the editor sends an empty title for an untitled note. Local saves keep
+// that as null, while the server returns the canonical default after sync.
+const untitled = (await request("memo.create", {
+  notebookId: inbox.id, title: "无标题笔记", contentMarkdown: "English 正文", tags: [],
+})).memo;
+const searchUntitled = () => request("memo.list", { notebookId: inbox.id, q: "无标题笔记", limit: 20 });
+assert.deepEqual((await searchUntitled()).memos.map((memo) => memo.id), [untitled.id]);
+const editedUntitled = (await request("memo.update", {
+  memoId: untitled.id, expectedRevision: untitled.revision, expectedContentHash: untitled.contentHash,
+  title: "", contentJson: { type: "doc", content: [{ type: "paragraph", content: [{ type: "text", text: "English 正文 edited" }] }] },
+  contentMarkdown: "English 正文 edited", contentText: "English 正文 edited", tags: [],
+})).memo;
+assert.equal(editedUntitled.title, null, "search must not rewrite the saved title");
+const untitledResults = await searchUntitled();
+assert.deepEqual(untitledResults.memos.map((memo) => memo.id), [untitled.id], "local autosave must not hide an untitled search result");
+assert.equal(untitledResults.totalCount, 1, "search count must include the local null title");
+await request("memo.update", {
+  memoId: untitled.id, expectedRevision: editedUntitled.revision, expectedContentHash: editedUntitled.contentHash,
+  title: "Explicit title", contentJson: editedUntitled.contentJson,
+  contentMarkdown: editedUntitled.contentMarkdown, contentText: editedUntitled.contentText, tags: [],
+});
+assert.equal((await searchUntitled()).totalCount, 0, "a genuinely nonmatching title must leave the search");
+await request("memo.delete", { memoId: untitled.id, permanent: true });
+
 const assertListMetadata = async (title, markdown) => {
   const created = await request("memo.create", { notebookId: inbox.id, title, contentMarkdown: markdown, tags: [] });
   const listed = (await request("memo.list", { q: title, limit: 20 })).memos.find((memo) => memo.id === created.memo.id);
@@ -201,6 +384,7 @@ const assertListMetadata = async (title, markdown) => {
   assert.equal(listed.structuredTable, expected.structuredTable, title);
   assert.deepEqual(listed.tablePreview, expected.tablePreview, title);
   assert.equal(Object.hasOwn(listed, "contentMarkdown"), false, `${title} list row must not include the document payload`);
+  return created.memo;
 };
 await assertListMetadata("Infographic list icon", serializeInfographicDocument({
   schemaVersion: 1,
@@ -212,6 +396,27 @@ await assertListMetadata("Mind map list icon", serializeDiagramDocument(createDe
 await assertListMetadata("Flowchart list icon", serializeDiagramDocument(createDefaultDiagramDocument("flowchart")));
 await assertListMetadata("Architecture list icon", serializeDiagramDocument(createDefaultDiagramDocument("architecture")));
 await assertListMetadata("Table list icon", serializeTableDocument(createDefaultTableDocument()));
+const trackedTable = {
+  schemaVersion: 4,
+  fields: [{ id: "state", name: "State", type: "text", trackHistory: true }, { id: "count", name: "Count", type: "number" }],
+  views: [{ id: "grid", name: "Grid", match: "all", filters: [], sorts: [] }],
+  records: [{ id: "row", cells: { state: "open", count: null } }],
+  computed: { count: { history: "CHANGE_COUNT", fieldId: "state" } },
+  history: { events: [], deleted: [] },
+};
+const trackedMemo = await assertListMetadata("Tracked table on desktop", serializeTableDocument(trackedTable));
+const readTracked = async () => (await request("memo.get", { memoId: trackedMemo.id })).memo;
+const openedTable = await readTracked();
+const editedTable = updateTableCell(parseTableDocument(openedTable.contentMarkdown), "row", "state", "done");
+const editedDoc = markdownToDoc(tableFallbackMarkdown(editedTable));
+await request("memo.update", {
+  memoId: trackedMemo.id, expectedRevision: openedTable.revision, expectedContentHash: openedTable.contentHash,
+  title: openedTable.title, contentJson: editedDoc, contentText: docToText(editedDoc),
+  contentMarkdown: serializeTableDocument(editedTable), tags: [],
+});
+const reopenedTable = parseTableDocument((await readTracked()).contentMarkdown);
+assert.deepEqual(reopenedTable, editedTable);
+assert.equal(reopenedTable.history.events.length, 1);
 await assertListMetadata("Broken infographic list icon", "<!-- edgeever-infographic-v1:broken -->");
 await request("memo.create", { notebookId: inbox.id, title: "Local daily", contentMarkdown: "prefix overlap", tags: ["local-daily"] });
 const tagged = await request("memo.list", { tag: "local", limit: 20 });
@@ -353,6 +558,26 @@ const renamedTag = await request("tag.rename", { tag: "batch-tag", name: "rename
 assert.equal(renamedTag.updated, 2);
 assert.ok((await request("tag.list")).tags.some((tag) => tag.name === "renamed-batch-tag"));
 assert.equal((await request("memo.moveBatch", { memoIds: [batchFirst.id, batchSecond.id], notebookId: batchNotebook.id })).moved, 2);
+const olderMemo = {
+  ...remoteMemo("memo_e2e_older_pin", { notebookId: batchNotebook.id }),
+  title: "Batch retro",
+  createdAt: "2000-01-01T00:00:00.000Z",
+};
+await applyRemoteMemo(olderMemo);
+assert.equal((await request("memo.pinBatch", { memoIds: [olderMemo.id], isPinned: true })).updated, 1);
+for (const sort of ["updated-desc", "created-desc", "title-asc", "title-desc"]) {
+  const list = (params) => request("memo.list", { notebookId: batchNotebook.id, sort, ...params });
+  const first = await list({ limit: 1 });
+  assert.deepEqual(first.memos.map((memo) => memo.id), [olderMemo.id], sort);
+  assert.equal(first.nextCursor, "1");
+  const rest = await list({ offset: Number(first.nextCursor), limit: 2 });
+  assert.deepEqual(rest.memos.map((memo) => memo.id).sort(), [batchFirst.id, batchSecond.id].sort());
+  assert.equal(rest.nextCursor, null);
+}
+assert.equal((await request("memo.pinBatch", { memoIds: [olderMemo.id], isPinned: false })).updated, 1);
+assert.equal((await request("memo.list", { notebookId: batchNotebook.id, sort: "created-desc" })).memos.at(-1).id, olderMemo.id);
+assert.equal((await request("memo.deleteBatch", { memoIds: [olderMemo.id] })).deleted, 1);
+assert.equal((await request("memo.emptyTrash")).deleted, 1);
 assert.equal((await request("memo.pinBatch", { memoIds: [batchFirst.id, batchSecond.id], isPinned: true })).updated, 2);
 assert.equal((await request("memo.list", { notebookId: batchNotebook.id, filter: "pinned", limit: 20 })).totalCount, 2);
 assert.equal((await request("memo.deleteBatch", { memoIds: [batchFirst.id, batchSecond.id] })).deleted, 2);
@@ -376,8 +601,13 @@ await request("resource.cache", {
     height: null,
   },
 });
+assert.deepEqual(await request("resource.integrity", { resourceId: "resource-from-merge-source" }), { byteSize: 42, sha256: "resource-hash" });
+assert.equal(await request("resource.integrity", { resourceId: "missing-resource" }), null);
 const merged = await request("memo.merge", { memoIds: [first.memo.id, second.memo.id] });
 assert.equal(merged.memo.sourceMemoIds.length, 2);
+assert.equal(merged.memo.contentJson.content.filter(node => node.type === "edgeeverMergeDivider").length, 1, "desktop merge must store a real divider node");
+assert.ok(merged.memo.contentMarkdown.includes("<!-- edgeever:merge-divider -->\n\n---"), "merge divider semantics must survive Markdown export");
+assert.ok(!merged.memo.contentText.includes("edgeever:merge-divider"), "internal divider markers must not appear in text previews");
 const trash = await request("memo.list", { trash: true, limit: 20 });
 assert.ok(trash.memos.some((memo) => memo.id === first.memo.id));
 const mergeOutbox = (await request("sync.outbox.list", { limit: 200 })).items.find((item) => item.kind === "memo.merge" && item.entityId === merged.memo.id);
@@ -387,7 +617,18 @@ await request("sync.apply", {
   changes: [{ entityType: "memo", operation: "upsert", entityId: remoteMergedMemo.id, memo: remoteMergedMemo, notebook: null }],
 });
 await request("sync.outbox.ack", { id: mergeOutbox.id, remoteMemo: remoteMergedMemo });
-await assert.rejects(() => request("memo.get", { memoId: merged.memo.id, includeDeleted: true }), /Query returned no rows/);
+const remappedMerged = await request("memo.get", { memoId: merged.memo.id, includeDeleted: true });
+assert.equal(remappedMerged.memo.id, remoteMergedMemo.id, "merge acknowledgement should remap the stale local memo id to the remote memo");
+const mergeCheckDb = new Database(join(dataDir, "edgeever.sqlite"), { readonly: true });
+try {
+  assert.equal(
+    mergeCheckDb.query("SELECT COUNT(*) AS count FROM memos WHERE id = ?").get(merged.memo.id).count,
+    0,
+    "merge acknowledgement should remove the local placeholder memo row",
+  );
+} finally {
+  mergeCheckDb.close();
+}
 assert.equal((await request("memo.get", { memoId: first.memo.id, includeDeleted: true })).memo.mergedIntoMemoId, remoteMergedMemo.id);
 const mergedResource = (await request("resource.list", { limit: 200 })).resources.find((resource) => resource.id === "resource-from-merge-source");
 assert.equal(mergedResource.memoId, remoteMergedMemo.id, "merge acknowledgement should remap resources before deleting the local memo");
@@ -455,6 +696,7 @@ const backups = await request("storage.backups");
 assert.ok(backups.backups.some((item) => item.path === backupWithResource.path));
 const afterBackup = await request("memo.create", { notebookId: inbox.id, title: "After backup", contentMarkdown: "should disappear after restore", tags: [] });
 await request("storage.restore", { path: backupWithResource.path });
+assert.deepEqual(parseTableDocument((await readTracked()).contentMarkdown), editedTable);
 await assert.rejects(() => request("memo.get", { memoId: afterBackup.memo.id }), /Query returned no rows/);
 assert.equal(readFileSync(join(stagedResourceDirectory, "stage-test.bin"), "utf8"), "offline attachment snapshot", "restore should recover staged resources");
 const outbox = await request("sync.outbox.list", { limit: 100 });
@@ -516,11 +758,21 @@ assert.equal(remainingNotebookIds.has(lawNotebook.id), false, "an empty child no
 assert.equal(remainingNotebookIds.has(historyNotebook.id), false, "every empty descendant should be deleted with the parent");
 const blockedNotebook = (await request("notebook.create", { name: "仍有笔记" })).notebook;
 const blockedChild = (await request("notebook.create", { name: "子笔记本", parentId: blockedNotebook.id })).notebook;
-await request("memo.create", { notebookId: blockedChild.id, title: "还在", contentMarkdown: "keep", tags: [] });
+const notebookTrashMemo = (await request("memo.create", { notebookId: blockedChild.id, title: "还在", contentMarkdown: "keep", tags: [] })).memo;
 await assert.rejects(request("notebook.delete", { notebookId: blockedNotebook.id }), /notebook_not_empty/);
 const blockedNotebookIds = new Set((await request("notebook.list")).notebooks.map((notebook) => notebook.id));
 assert.equal(blockedNotebookIds.has(blockedNotebook.id), true, "a notebook with notes in a child should stay");
 assert.equal(blockedNotebookIds.has(blockedChild.id), true, "a child notebook that still has notes should stay");
+await request("notebook.trash", { notebookId: blockedNotebook.id });
+const trashedNotebookIds = new Set((await request("notebook.list")).notebooks.map((notebook) => notebook.id));
+assert.equal(trashedNotebookIds.has(blockedNotebook.id), false);
+assert.equal(trashedNotebookIds.has(blockedChild.id), false);
+assert.equal((await request("memo.get", { memoId: notebookTrashMemo.id, includeDeleted: true })).memo.isDeleted, true);
+const trashAction = (await request("sync.outbox.list", { limit: 200 })).items.find((item) => item.kind === "notebook.trash");
+assert.deepEqual(trashAction.payload, { notebookId: blockedNotebook.id, notebookIds: [blockedChild.id, blockedNotebook.id] });
+const restoredChildMemo = (await request("memo.restore", { memoId: notebookTrashMemo.id })).memo;
+assert.equal(restoredChildMemo.notebookId, inbox.id);
+assert.equal(restoredChildMemo.contentMarkdown, "keep");
 
 // Reproduce the installed client's failed notebook acknowledgement with notes
 // and a child already referring to the placeholder.
@@ -543,7 +795,7 @@ for (const item of notebookQueue.filter((item) => item.kind === "memo.create" &&
 }
 const dependentUpdate = notebookQueue.find((item) => item.kind === "memo.update" && item.entityId === pendingNotes[0].id);
 await request("sync.outbox.fail", { id: dependentUpdate.id, version: dependentUpdate.version, error: "Memo not found", errorCode: "memo_not_found", retryable: false });
-const durableNotebook = { ...pendingNotebook, id: "nb_regression_durable" };
+const durableNotebook = { ...pendingNotebook, id: "nb_local_restored" };
 await request("sync.apply", { changes: [{ entityType: "notebook", operation: "upsert", entityId: durableNotebook.id, notebook: durableNotebook }] });
 // Force the final acknowledgement to fail after all remapping statements.
 // Every relationship and queue payload must roll back together.
@@ -567,6 +819,8 @@ inspectionDb.close();
 await request("sync.outbox.ack", { id: parentCreate.id, version: parentCreate.version, remoteNotebook: durableNotebook });
 const afterNotebooks = (await request("notebook.list")).notebooks;
 assert.ok(!afterNotebooks.some((notebook) => notebook.id === pendingNotebook.id));
+assert.equal(afterNotebooks.find((notebook) => notebook.id === durableNotebook.id).pendingCreation, false);
+assert.equal(afterNotebooks.find((notebook) => notebook.id === pendingChild.id).pendingCreation, true);
 assert.equal(afterNotebooks.find((notebook) => notebook.id === pendingChild.id).parentId, durableNotebook.id);
 const remappedQueue = (await request("sync.outbox.list", { limit: 200 })).items;
 assert.equal(remappedQueue.find((item) => item.entityId === pendingChild.id).payload.parentId, durableNotebook.id);
@@ -589,6 +843,93 @@ assert.equal(recoveredUpdate.payload.contentMarkdown, "edited body survives reco
 assert.equal(recoveredUpdate.payload.expectedRevision, 1);
 assert.equal(recoveredUpdate.status, "pending", "missing-memo edits should recover after memo create acknowledgement");
 
+// Exercise appearance through the public JSON-RPC boundary, including rollback and sync.
+const appearanceBook = (await request("notebook.create", { name: "Appearance regression" })).notebook;
+const appearance = { icon: "alarm-clock", color: "#2563eb", textColor: "#dc2626", isBold: true, iconInverted: true, rowInverted: true };
+const readAppearance = async () => (await request("notebook.list")).notebooks.find(book => book.id === appearanceBook.id);
+const changedAppearance = (await request("notebook.update", { notebookId: appearanceBook.id, ...appearance })).notebook;
+for (const [key, value] of Object.entries(appearance)) assert.equal(changedAppearance[key], value);
+const appearanceQueue = (await request("sync.outbox.list", { limit: 1000 })).items.find(item => item.kind === "notebook.update" && item.entityId === appearanceBook.id);
+assert.ok(appearanceQueue);
+for (const [key, value] of Object.entries(appearance)) assert.equal(appearanceQueue.payload[key], value);
+await assert.rejects(request("notebook.update", { notebookId: appearanceBook.id, name: "Must roll back", rowInverted: "yes" }), /Invalid notebook/);
+assert.equal((await readAppearance()).name, "Appearance regression");
+const pulledAppearance = { ...changedAppearance, textColor: "#16a34a", isBold: false, iconInverted: false, rowInverted: false };
+await request("sync.apply", { changes: [{ entityType: "notebook", operation: "upsert", entityId: appearanceBook.id, notebook: pulledAppearance }] });
+for (const key of Object.keys(appearance)) assert.equal((await readAppearance())[key], pulledAppearance[key]);
+
+// Offline sources must become cloud ids inside a queued merge, and a merge
+// result must support another queued merge and an immediate editor autosave.
+const offlineSources = await Promise.all([
+  "![One](/api/v1/resources/res_one/blob)",
+  "![Two](/api/v1/resources/res_two/blob)",
+  "Before\n\n![Three](/api/v1/resources/res_three/blob)\n\nAfter",
+].map(async (body) => (
+  await request("memo.create", { notebookId: inbox.id, contentMarkdown: body, contentJson: markdownToDoc(body) })
+).memo));
+const prepareMerge = (memos) => {
+  const contentJson = mergeMemoDocs(memos.map((memo) => memo.contentJson));
+  return {
+    memoIds: memos.map((memo) => memo.id),
+    preparedContent: {
+      sources: memos.map(({ id, revision, contentHash }) => ({ id, revision, contentHash })),
+      contentJson,
+      contentMarkdown: docToMarkdown(contentJson),
+      contentText: docToText(contentJson),
+    },
+  };
+};
+const staleMerge = prepareMerge(offlineSources.slice(0, 2));
+staleMerge.preparedContent.sources[1].contentHash = "stale-hash";
+await assert.rejects(request("memo.merge", staleMerge), /source note changed/);
+for (const memoId of staleMerge.memoIds) assert.equal((await request("memo.get", { memoId })).memo.isDeleted, false);
+
+const offlineMerge = (await request("memo.merge", prepareMerge(offlineSources.slice(0, 2)))).memo;
+const reopenedGallery = (await request("memo.get", { memoId: offlineMerge.id })).memo.contentJson.content;
+assert.deepEqual(reopenedGallery.map((node) => node.type), ["edgeeverImageGallery"]);
+assert.deepEqual(reopenedGallery[0].content.map((image) => image.attrs.alt), ["One", "Two"]);
+const chainedMerge = (await request("memo.merge", prepareMerge([offlineMerge, offlineSources[2]]))).memo;
+assert.deepEqual(chainedMerge.contentJson.content.map((node) => node.type), [
+  "edgeeverImageGallery", "edgeeverMergeDivider", "paragraph", "image", "paragraph",
+]);
+const readQueuedMerge = async (memoId) => (await request("sync.outbox.list", { limit: 200 })).items.find(item => item.kind === "memo.merge" && item.entityId === memoId);
+for (const [index, source] of offlineSources.entries()) {
+  const create = (await request("sync.outbox.list", { limit: 200 })).items.find(item => item.kind === "memo.create" && item.entityId === source.id);
+  await request("sync.outbox.ack", { id: create.id, version: create.version, remoteMemo: { ...source, id: `memo_offline_source_${index}` } });
+}
+const readyMerge = await readQueuedMerge(offlineMerge.id);
+assert.deepEqual(readyMerge.payload.memoIds, ["memo_offline_source_0", "memo_offline_source_1"]);
+assert.ok(readyMerge.version > 1, "source remapping must invalidate stale queued merge versions");
+const cloudMerge = { ...offlineMerge, id: "memo_offline_merge_cloud", sourceMemoIds: readyMerge.payload.memoIds, contentHash: "cloud-merge-hash" };
+await request("sync.outbox.ack", { id: readyMerge.id, version: readyMerge.version, remoteMemo: cloudMerge });
+const readyChainedMerge = await readQueuedMerge(chainedMerge.id);
+assert.deepEqual(readyChainedMerge.payload.memoIds, [cloudMerge.id, "memo_offline_source_2"]);
+const cloudChainedMerge = { ...chainedMerge, id: "memo_chained_merge_cloud", sourceMemoIds: readyChainedMerge.payload.memoIds, contentHash: "cloud-chained-merge-hash" };
+await request("sync.outbox.ack", { id: readyChainedMerge.id, version: readyChainedMerge.version, remoteMemo: cloudChainedMerge });
+await request("memo.update", {
+  memoId: cloudChainedMerge.id,
+  contentMarkdown: "edited immediately after merge sync",
+  expectedRevision: chainedMerge.revision,
+  expectedContentHash: chainedMerge.contentHash,
+});
+const mergedUpdate = (await request("sync.outbox.list", { limit: 200 })).items.find(item => item.kind === "memo.update" && item.entityId === cloudChainedMerge.id);
+assert.equal(mergedUpdate.payload.expectedContentHash, cloudChainedMerge.contentHash, "an autosave must use the acknowledged merge's cloud base");
+assert.equal(mergedUpdate.payload.contentMarkdown, "edited immediately after merge sync");
+
+const todoCreated = (await request("memo.create", {
+  notebookId: inbox.id,
+  title: "Todo note",
+  contentMarkdown: "- [ ] Sidecar todo task",
+})).memo;
+const plainCreated = (await request("memo.create", {
+  notebookId: inbox.id,
+  title: "Plain note",
+  contentMarkdown: "No tasks here",
+})).memo;
+const todoMemos = (await request("memo.listTodoMemos")).memos;
+assert.ok(todoMemos.some((memo) => memo.id === todoCreated.id), "memo.listTodoMemos should include notes with task items");
+assert.ok(!todoMemos.some((memo) => memo.id === plainCreated.id), "memo.listTodoMemos should skip notes without task items");
+
 child.stdin.end();
 await new Promise((resolve) => child.once("close", resolve));
-console.log(JSON.stringify({ ok: true, checked: ["memo.create", "memo.list.search", "memo.list.noteKind", "memo.list.tag", "memo.list.subtree", "memo.update", "memo.update.coalesce", "memo.revisions", "memo.restoreRevision", "memo.revision.cache", "tag.rename", "memo.moveBatch", "memo.pinBatch", "memo.deleteBatch", "memo.restore", "memo.emptyTrash", "memo.merge", "template.cache", "template.create.payload", "template.delete", "storage.backup", "storage.backups", "storage.restore", "sync.apply.merge-page-order", "sync.apply.deleted-notebook", "sync.apply.renamed-inbox", "sync.outbox", "sync.outbox.notebook-remap", "sync.outbox.notebook-remap-rollback", "sync.outbox.retry", "sync.outbox.recoverMemoUpdate", "sync.outbox.discard", "notebook.delete.empty-tree", "notebook.delete.not-empty"] }));
+console.log(JSON.stringify({ ok: true, checked: ["notebook.appearance.roundtrip-sync-rollback", "memo.create", "memo.list.search", "memo.list.untitled", "memo.list.noteKind", "memo.table.v4.edit-restore", "memo.list.tag", "memo.list.subtree", "memo.listTodoMemos", "memo.update", "memo.update.coalesce", "memo.revisions", "memo.restoreRevision", "memo.revision.cache", "tag.rename", "memo.moveBatch", "memo.pinBatch", "memo.deleteBatch", "memo.restore", "memo.emptyTrash", "memo.merge", "template.cache", "template.create.payload", "template.delete", "storage.backup", "storage.backups", "storage.restore", "sync.apply.merge-page-order", "sync.apply.deleted-notebook", "sync.apply.renamed-inbox", "sync.outbox", "sync.outbox.notebook-remap", "sync.outbox.notebook-remap-rollback", "sync.outbox.retry", "sync.outbox.recoverMemoUpdate", "sync.outbox.discard", "notebook.delete.empty-tree", "notebook.delete.not-empty", "sync.outbox.adopt-and-ack", "sync.outbox.missing-404"] }));

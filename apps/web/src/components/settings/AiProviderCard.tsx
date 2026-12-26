@@ -1,10 +1,19 @@
 import { useEffect, useMemo, useRef, useState, type FormEvent, type ReactNode } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import type { AiModelConfig, AiProvider, AiProviderConfig, AuthSession } from "@edgeever/shared";
-import { CheckCircle2, Loader2, MoreHorizontal, Pencil, Plus, RefreshCw, Trash2 } from "lucide-react";
+import { AI_REQUEST_HEADER_LIMITS, type AiDiscoveredModel, type AiModelConfig, type AiProvider, type AiProviderConfig, type AuthSession } from "@edgeever/shared";
+import { CheckCircle2, Loader2, MoreHorizontal, Pencil, Plus, RefreshCw, SlidersHorizontal, Trash2 } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { aiErrorMessage, isLegacyProviderDisplayName, providerDefaults, trimAiText } from "@/components/settings/ai-provider-options";
-import { AiModelIdInput } from "@/components/settings/AiModelIdInput";
+import {
+  customHeadersErrorMessageKey,
+  resolveCustomHeadersDraft,
+} from "@/components/settings/ai-provider-headers";
+import { ComboboxInput } from "@/components/ComboboxInput";
+import {
+  AiModelOutputBudgetDialog,
+  hasCustomAiModelOutputBudgets,
+  supportsAiModelOutputBudgets,
+} from "@/components/settings/AiModelOutputBudgetDialog";
 import { Button } from "@/components/ui/button";
 import {
   Dialog,
@@ -24,6 +33,7 @@ import {
 import { Input } from "@/components/ui/input";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Switch } from "@/components/ui/switch";
+import { Textarea } from "@/components/ui/textarea";
 import { api, getConfiguredDesktopApiBaseUrl } from "@/lib/api";
 import {
   AI_MODEL_DISCOVERY_FRESH_MS,
@@ -36,12 +46,16 @@ import {
 
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/components/ui/tooltip";
 
-export const AiProviderCard = ({ provider: saved, defaultDisplayName, defaultModelId, readOnly, onChanged }: {
+// A stable empty list, so memos keyed on the discovered models do not rerun every render.
+const EMPTY_DISCOVERED_MODELS: AiDiscoveredModel[] = [];
+
+export const AiProviderCard = ({ provider: saved, defaultDisplayName, defaultModelId, readOnly, onChanged, customHeadersSupported = false }: {
   provider: AiProviderConfig;
   defaultDisplayName: string;
   defaultModelId: string | null;
   readOnly: boolean;
   onChanged: () => Promise<unknown>;
+  customHeadersSupported?: boolean;
 }) => {
   const { t } = useTranslation();
   const queryClient = useQueryClient();
@@ -54,12 +68,16 @@ export const AiProviderCard = ({ provider: saved, defaultDisplayName, defaultMod
   const [displayName, setDisplayName] = useState(effectiveDisplayName);
   const [baseUrl, setBaseUrl] = useState(saved.baseUrl ?? "");
   const [apiKey, setApiKey] = useState("");
+  const [customHeadersText, setCustomHeadersText] = useState("");
+  const [clearCustomHeaders, setClearCustomHeaders] = useState(false);
   const [modelId, setModelId] = useState("");
   const [discoveryRevision, setDiscoveryRevision] = useState(0);
   const [showConnection, setShowConnection] = useState(false);
   const [showAddModel, setShowAddModel] = useState(false);
   const [manualDiscovery, setManualDiscovery] = useState(false);
   const [manualDiscoveryFailed, setManualDiscoveryFailed] = useState(false);
+  const [budgetModelId, setBudgetModelId] = useState<string | null>(null);
+  const budgetModel = budgetModelId ? saved.models.find((model) => model.id === budgetModelId) ?? null : null;
 
   useEffect(() => {
     setProvider(saved.provider);
@@ -92,7 +110,8 @@ export const AiProviderCard = ({ provider: saved, defaultDisplayName, defaultMod
     refetchOnReconnect: true,
     refetchInterval: (query) => nextModelDiscoveryRefresh(query.state.dataUpdatedAt, query.state.errorUpdatedAt),
   });
-  const discoveredModels = discoveryQuery.data?.models ?? [];
+  const discoveredModels = discoveryQuery.data?.models ?? EMPTY_DISCOVERED_MODELS;
+  const discoveredModelOptions = useMemo(() => discoveredModels.map((model) => ({ value: model.modelId, label: model.displayName })), [discoveredModels]);
   const discoveryLoading = discoveryQuery.isFetching && (!discoveryQuery.data || manualDiscovery);
   const discoveryError = (discoveryQuery.error && !discoveryQuery.data) || manualDiscoveryFailed;
   useEffect(() => {
@@ -108,6 +127,21 @@ export const AiProviderCard = ({ provider: saved, defaultDisplayName, defaultMod
     void discoveryQuery.refetch({ cancelRefetch: false });
   };
 
+  const savedCustomHeaderNames = saved.customHeaderNames ?? [];
+  const hasSavedCustomHeaders = savedCustomHeaderNames.length > 0;
+  const customHeadersDraft = resolveCustomHeadersDraft({
+    text: customHeadersText,
+    clear: clearCustomHeaders,
+    hasSaved: hasSavedCustomHeaders,
+    supported: customHeadersSupported,
+  });
+  const customHeadersErrorMessage = customHeadersDraft.error
+    ? t(customHeadersErrorMessageKey(customHeadersDraft.error.issue), {
+      name: customHeadersDraft.error.header ?? "",
+      count: AI_REQUEST_HEADER_LIMITS.maxHeaders,
+    })
+    : null;
+
   const saveMutation = useMutation({
     mutationFn: () => api.updateAiProvider(saved.id, {
       provider,
@@ -115,6 +149,7 @@ export const AiProviderCard = ({ provider: saved, defaultDisplayName, defaultMod
       baseUrl,
       isEnabled: saved.isEnabled,
       ...(apiKey ? { apiKey } : {}),
+      ...(customHeadersDraft.customHeaders !== undefined ? { customHeaders: customHeadersDraft.customHeaders } : {}),
     }),
     onSuccess: async () => {
       await queryClient.cancelQueries({ queryKey: ["ai-provider-models", saved.id] });
@@ -122,6 +157,8 @@ export const AiProviderCard = ({ provider: saved, defaultDisplayName, defaultMod
       removeModelDiscoveryCache(storageKey);
       setDiscoveryRevision((revision) => revision + 1);
       setApiKey("");
+      setCustomHeadersText("");
+      setClearCustomHeaders(false);
       setShowConnection(false);
       await onChanged();
     },
@@ -150,6 +187,7 @@ export const AiProviderCard = ({ provider: saved, defaultDisplayName, defaultMod
       provider,
       baseUrl,
       ...(apiKey ? { apiKey } : {}),
+      ...(customHeadersDraft.customHeaders !== undefined ? { customHeaders: customHeadersDraft.customHeaders } : {}),
     }),
   });
   const addModelMutation = useMutation({
@@ -175,7 +213,8 @@ export const AiProviderCard = ({ provider: saved, defaultDisplayName, defaultMod
   const connectionDirty = provider !== saved.provider
     || trimAiText(displayName) !== trimAiText(effectiveDisplayName)
     || trimAiText(baseUrl) !== trimAiText(saved.baseUrl)
-    || Boolean(apiKey);
+    || Boolean(apiKey)
+    || customHeadersDraft.dirty;
   const connectionError = saveMutation.error ?? testMutation.error;
   const cardError = toggleMutation.error ?? deleteMutation.error ?? addModelMutation.error ?? deleteModelMutation.error;
   const handleProviderChange = (next: AiProvider) => {
@@ -189,6 +228,8 @@ export const AiProviderCard = ({ provider: saved, defaultDisplayName, defaultMod
     setDisplayName(effectiveDisplayName);
     setBaseUrl(saved.baseUrl ?? "");
     setApiKey("");
+    setCustomHeadersText("");
+    setClearCustomHeaders(false);
     saveMutation.reset();
     testMutation.reset();
   };
@@ -211,7 +252,12 @@ export const AiProviderCard = ({ provider: saved, defaultDisplayName, defaultMod
   };
   const submit = (event: FormEvent) => {
     event.preventDefault();
+    if (customHeadersDraft.error) return;
     saveMutation.mutate();
+  };
+  const runTest = () => {
+    if (customHeadersDraft.error) return;
+    testMutation.mutate();
   };
   const deleteProvider = () => {
     if (window.confirm(t("aiModel.deleteProviderConfirm", { name: effectiveDisplayName }))) deleteMutation.mutate();
@@ -291,6 +337,27 @@ export const AiProviderCard = ({ provider: saved, defaultDisplayName, defaultMod
                     <span className="shrink-0 rounded border border-slate-200 bg-slate-100 px-1 py-0.5 text-xs font-normal text-slate-700">
                       {t("aiModel.defaultBadge")}
                     </span>
+                  ) : null}
+                  {supportsAiModelOutputBudgets(model) ? (
+                    <Tooltip>
+                      <TooltipTrigger asChild>
+                        <Button
+                          type="button"
+                          variant="ghost"
+                          size="icon"
+                          className={hasCustomAiModelOutputBudgets(model)
+                            ? "h-4 w-4 shrink-0 text-slate-700 hover:bg-card hover:text-slate-900"
+                            : "h-4 w-4 shrink-0 text-slate-400 hover:bg-card hover:text-slate-900"}
+                          onClick={() => setBudgetModelId(model.id)}
+                          aria-label={`${t(hasCustomAiModelOutputBudgets(model) ? "aiModel.outputBudgetCustomized" : "aiModel.outputBudget")}: ${model.displayName}`}
+                        >
+                          <SlidersHorizontal className="h-3 w-3" />
+                        </Button>
+                      </TooltipTrigger>
+                      <TooltipContent side="bottom">
+                        {t(hasCustomAiModelOutputBudgets(model) ? "aiModel.outputBudgetCustomized" : "aiModel.outputBudget")}
+                      </TooltipContent>
+                    </Tooltip>
                   ) : null}
                   <Tooltip>
                     <TooltipTrigger asChild>
@@ -378,6 +445,76 @@ export const AiProviderCard = ({ provider: saved, defaultDisplayName, defaultMod
                   />
                 </Field>
               </div>
+              {customHeadersSupported ? (
+                <div className="grid gap-1.5 sm:col-span-2">
+                  <Field
+                    label={t("aiModel.customHeaders")}
+                    hint={hasSavedCustomHeaders
+                      ? t("aiModel.customHeadersSavedHint", { count: savedCustomHeaderNames.length })
+                      : undefined}
+                  >
+                    <Textarea
+                      className="min-h-20 font-mono text-xs"
+                      rows={3}
+                      value={customHeadersText}
+                      onChange={(event) => {
+                        const next = event.target.value;
+                        setCustomHeadersText(next);
+                        if (next.trim()) setClearCustomHeaders(false);
+                      }}
+                      placeholder={t("aiModel.customHeadersPlaceholder")}
+                      disabled={readOnly}
+                    />
+                  </Field>
+                  {hasSavedCustomHeaders ? (
+                    <div className="grid gap-1.5">
+                      <div className="flex flex-wrap gap-1.5">
+                        {savedCustomHeaderNames.map((name) => (
+                          <span
+                            key={name}
+                            className={`rounded-md border border-slate-200 bg-slate-50 px-1.5 py-0.5 font-mono text-[11px] text-slate-600${clearCustomHeaders ? " line-through opacity-60" : ""}`}
+                          >
+                            {name}
+                          </span>
+                        ))}
+                      </div>
+                      {clearCustomHeaders ? (
+                        <div>
+                          <Button
+                            type="button"
+                            variant="outline"
+                            size="sm"
+                            className="h-7 text-xs font-normal"
+                            disabled={readOnly}
+                            onClick={() => setClearCustomHeaders(false)}
+                          >
+                            {t("common.cancel")}
+                          </Button>
+                        </div>
+                      ) : (
+                        <div>
+                          <Button
+                            type="button"
+                            variant="ghost"
+                            size="sm"
+                            className="h-7 px-2 text-xs font-normal text-rose-600 hover:text-rose-700"
+                            disabled={readOnly}
+                            onClick={() => {
+                              setCustomHeadersText("");
+                              setClearCustomHeaders(true);
+                            }}
+                          >
+                            {t("aiModel.customHeadersClear")}
+                          </Button>
+                        </div>
+                      )}
+                    </div>
+                  ) : null}
+                  {customHeadersErrorMessage ? (
+                    <p className="text-xs font-medium text-rose-600" role="alert">{customHeadersErrorMessage}</p>
+                  ) : null}
+                </div>
+              ) : null}
             </div>
             {testMutation.isSuccess ? (
               <p className="flex items-center gap-1.5 text-xs font-medium text-emerald-700">
@@ -394,18 +531,30 @@ export const AiProviderCard = ({ provider: saved, defaultDisplayName, defaultMod
               <Button
                 type="button"
                 variant="outline"
-                disabled={connectionBusy || !trimAiText(baseUrl) || (!saved.hasApiKey && !apiKey) || saved.models.length === 0}
-                onClick={() => testMutation.mutate()}
+                disabled={connectionBusy || !trimAiText(baseUrl) || (!saved.hasApiKey && !apiKey) || saved.models.length === 0 || Boolean(customHeadersDraft.error)}
+                onClick={runTest}
               >
                 {testMutation.isPending ? <Loader2 className="h-4 w-4 animate-spin" /> : null}{t("aiModel.test")}
               </Button>
-              <Button type="submit" variant="solid" disabled={readOnly || connectionBusy || !connectionDirty || !trimAiText(displayName) || !trimAiText(baseUrl)}>
+              <Button type="submit" variant="solid" disabled={readOnly || connectionBusy || !connectionDirty || !trimAiText(displayName) || !trimAiText(baseUrl) || Boolean(customHeadersDraft.error)}>
                 {saveMutation.isPending ? <Loader2 className="h-4 w-4 animate-spin" /> : null}{t("common.save")}
               </Button>
             </DialogFooter>
           </form>
         </DialogContent>
       </Dialog>
+
+      {budgetModel ? (
+        <AiModelOutputBudgetDialog
+          key={budgetModel.id}
+          providerConfigId={saved.id}
+          model={budgetModel}
+          readOnly={readOnly}
+          open
+          onOpenChange={(open) => { if (!open) setBudgetModelId(null); }}
+          onChanged={onChanged}
+        />
+      ) : null}
 
       <Dialog open={showAddModel} onOpenChange={handleAddModelChange}>
         <DialogContent
@@ -432,10 +581,10 @@ export const AiProviderCard = ({ provider: saved, defaultDisplayName, defaultMod
             <Field as="div" label={t("aiModel.modelId")} hint={discoveryLoading
               ? t("aiModel.discoveryLoading")
               : discoveryQuery.data ? t("aiModel.discoveryComplete", { count: discoveredModels.length }) : undefined}>
-              <AiModelIdInput
+              <ComboboxInput
                 value={modelId}
                 onValueChange={setModelId}
-                models={discoveredModels}
+                options={discoveredModelOptions}
                 placeholder={t("aiModel.modelIdPlaceholder")}
               />
             </Field>
@@ -443,7 +592,16 @@ export const AiProviderCard = ({ provider: saved, defaultDisplayName, defaultMod
               <p className="text-xs font-medium text-rose-600" role="alert">
                 {addModelMutation.error
                   ? aiErrorMessage(addModelMutation.error, t("aiModel.failed"), t("aiModel.encryptionKeyMissing"), t("aiModel.savedCredentialsUnavailable"))
-                  : t("aiModel.discoveryFailed")}
+                  : (
+                    // Keep the fixed copy, but also surface the gateway's own reason
+                    // (e.g. New API answers "分组 svip 下模型 xx 无可用渠道" on HTTP 503).
+                    <span className="grid gap-1">
+                      <span>{t("aiModel.discoveryFailed")}</span>
+                      {discoveryQuery.error instanceof Error && discoveryQuery.error.message ? (
+                        <span className="break-all font-normal text-rose-500">{discoveryQuery.error.message}</span>
+                      ) : null}
+                    </span>
+                  )}
               </p>
             ) : null}
             <DialogFooter className="gap-2 sm:space-x-0 sm:justify-between">

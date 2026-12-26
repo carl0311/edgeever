@@ -1,6 +1,7 @@
 import { readFileSync } from "node:fs";
 import { describe, expect, test } from "bun:test";
-import { MEMO_CONTENT_STYLE } from "@edgeever/shared";
+import { MEMO_CONTENT_STYLE, NOTE_PROSE_HEADING_SCALE } from "@edgeever/shared";
+import { readGlobalsCss } from "./read-globals-css.mjs";
 
 const PRESET_THEME_FILES = [
   "minimal-emerald.css",
@@ -9,7 +10,9 @@ const PRESET_THEME_FILES = [
   "modern-mint.css",
 ];
 
-const readStyle = (relativePath) => readFileSync(new URL(relativePath, import.meta.url), "utf8");
+const readStyle = (relativePath) => (
+  relativePath === "./globals.css" ? readGlobalsCss() : readFileSync(new URL(relativePath, import.meta.url), "utf8")
+);
 
 const declarationsForSelector = (source, selectorSuffix) =>
   [...source.matchAll(/([^{}]+)\{([^{}]*)\}/g)]
@@ -35,11 +38,17 @@ describe("editor typography contract", () => {
   });
 
   test("keeps the native editor and applies account prose instead of paper themes", () => {
-    const editorPane = readStyle("../components/EditorPane.tsx");
+    const editorPane = [
+      readStyle("../components/EditorPane.tsx"),
+      readStyle("../components/editor/EditorPaneCanvas.tsx"),
+    ].join("\n");
     const publishLayout = readStyle("./publish-layout.css");
 
     expect(editorPane).toContain('data-editor-theme="default"');
     expect(editorPane).toContain("data-note-palette={noteProse.palette}");
+    expect(editorPane).toContain("data-note-heading-style={noteProseStyle.headingStyle}");
+    expect(editorPane).toContain("data-note-quote-style={noteProseStyle.quoteStyle}");
+    expect(editorPane).toContain("data-note-emphasis-style={noteProseStyle.emphasisStyle}");
     expect(editorPane).toContain("noteProseCssVariables(noteProse)");
     expect(editorPane).not.toContain("isPaperEditorTheme");
     expect(editorPane).toContain("MEMO_CONTENT_STYLE.divider");
@@ -81,22 +90,24 @@ describe("editor typography contract", () => {
     expect(prose).not.toContain('data-note-palette="custom"');
   });
 
-  test("named palettes recolor links, bold, and checked task boxes while code stays neutral", () => {
+  test("named palettes recolor links, bold, checked task boxes, and table surfaces while inline code stays neutral", () => {
     const prose = readStyle("./note-prose.css");
 
     expect(prose).toMatch(/color:\s*var\(--note-palette-link\)/);
-    expect(prose).not.toMatch(/--note-palette-code-text/);
     expect(prose).toMatch(/color:\s*var\(--note-palette-accent\)/);
     expect(prose).toMatch(/accent-color:\s*var\(--note-palette-accent\)/);
     expect(prose).toMatch(/ul\[data-type="taskList"\] li\[data-checked\] > label input/);
-    expect(prose).not.toMatch(/\.ProseMirror (?:code|pre code)/);
+    expect(prose).toMatch(/\.ProseMirror pre code/);
+    expect(prose).toMatch(/background:\s*var\(--note-palette-accent\)/);
+    expect(prose).toMatch(/background:\s*#f9fafb/);
     const globals = readStyle("./globals.css");
-    expect(declarationsForSelector(globals, ".ProseMirror code")).toContain("color: #3d4450;");
+    expect(declarationsForSelector(globals, ".ProseMirror :not(pre) > code")).toContain("color: #1f2937;");
+    expect(declarationsForSelector(globals, ".ProseMirror :not(pre) > code")).toContain("background: #f3f4f6;");
+    expect(prose).not.toMatch(/--note-palette-code-text/);
+    expect(prose).not.toMatch(/--note-palette-code-bg/);
     expect(prose).not.toMatch(/--note-palette-text/);
-    expect(prose).not.toMatch(/--note-palette-surface/);
     expect(prose).not.toMatch(/--note-palette-muted/);
     expect(prose).not.toMatch(/--note-palette-divider/);
-    expect(prose).not.toMatch(/--note-palette-code-bg/);
     expect(prose).not.toMatch(/blockquote/);
   });
 
@@ -150,6 +161,41 @@ describe("editor typography contract", () => {
     }
   });
 
+  test("lets the system font follow the OS locale for Han glyphs", () => {
+    const globals = readStyle("./globals.css");
+    const mobileEditor = readStyle("./mobile-markdown-editor.css");
+    const systemStack =
+      '-apple-system, BlinkMacSystemFont, "Segoe UI", Inter, ui-sans-serif, system-ui, sans-serif';
+    const regionFaces = ["PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Noto Sans SC"];
+    const fontSans = globals.match(/--font-sans:\s*([^;]+);/)?.[1];
+    const systemFamily = globals.match(/--edgeever-system-font-family:\s*([^;]+);/)?.[1];
+
+    expect(fontSans).toBe(systemStack);
+    expect(systemFamily).toBe(systemStack);
+    for (const face of regionFaces) {
+      expect(fontSans).not.toContain(face);
+    }
+
+    const mobileDiagramText = declarationsForSelector(mobileEditor, ".edgeever-mermaid-svg text");
+    expect(mobileDiagramText).toContain("var(--edgeever-system-font-family,");
+    for (const face of regionFaces) {
+      expect(mobileDiagramText).not.toContain(face);
+    }
+  });
+
+  test("uses the local semibold face for Japanese system-font editor headings", () => {
+    const globals = readStyle("./globals.css");
+    const headingRules = declarationsForSelector(globals, ".ProseMirror h1");
+    const japaneseHeadingRules = declarationsForSelector(
+      globals,
+      ':where(html:not([data-editor-body-font]) .edgeever-editor[data-editor-theme="default"] .ProseMirror) h1:lang(ja)',
+    );
+
+    expect(headingRules).toMatch(/font-weight\s*:\s*650\s*;/);
+    expect(japaneseHeadingRules).toContain('font-family: "EdgeEver Japanese Heading", var(--edgeever-system-font-family);');
+    expect(globals).toMatch(/@font-face\s*\{[^}]*font-family:\s*"EdgeEver Japanese Heading";[^}]*src:\s*local\("Yu Gothic UI Semibold"\),\s*local\("YuGothicUI-Semibold"\);[^}]*font-weight:\s*600;/);
+  });
+
   test("does not let preset themes override table geometry", () => {
     const geometryPattern =
       /(?<![\w-])(?:padding|min-width|max-width|min-height|max-height|line-height|table-layout|width|height)(?:-[a-z]+)?\s*:/;
@@ -171,6 +217,84 @@ describe("editor typography contract", () => {
       expect(tableRules).not.toMatch(/--mobile-table-column-width\s*:/);
       expect(tableRules).not.toMatch(/\bborder\s*:/);
     }
+  });
+
+  test("shows borderless H1-H6 level indicators in the left gutter only on the active focused heading", () => {
+    const globals = readStyle("./globals.css");
+    const editorPane = [
+      readStyle("../components/EditorPane.tsx"),
+      readStyle("../components/editor/useEditorTiptapInstance.ts"),
+    ].join("\n");
+    const publicShare = readStyle("../components/PublicSharePage.tsx");
+    const phonePreview = readStyle("../components/EditorPhonePreview.tsx");
+    const printAppearance = readStyle("../lib/note-print-appearance.ts");
+
+    expect(editorPane).toContain("ActiveHeadingIndicator");
+
+    for (const level of [1, 2, 3, 4, 5, 6]) {
+      const selector = level === 2
+        ? '.edgeever-editor[data-editor-theme="default"]:not([data-note-heading-style="numbered"]) .ProseMirror.edgeever-note-rich-editor.ProseMirror-focused[contenteditable="true"] h2[data-active-heading="true"]::before'
+        : `.edgeever-editor[data-editor-theme="default"] .ProseMirror.edgeever-note-rich-editor.ProseMirror-focused[contenteditable="true"] h${level}[data-active-heading="true"]::before`;
+      const declarations = declarationsForSelector(globals, selector);
+      expect(declarations).toContain(`content: "H${level}";`);
+      expect(declarations).toContain("position: absolute;");
+      expect(declarations).toContain("right: calc(100% + 0.5rem);");
+      expect(declarations).not.toMatch(/\bborder(?:-color)?\s*:/);
+      expect(declarations).not.toMatch(/\bbackground\s*:/);
+    }
+
+    expect(globals).toContain(
+      '.edgeever-editor[data-editor-theme="default"][data-note-heading-style="numbered"] .ProseMirror.edgeever-note-rich-editor.ProseMirror-focused[contenteditable="true"] h2[data-active-heading="true"]::after',
+    );
+    expect(globals).toContain('content: "H2 · SECTION " counter(note-prose-h2, decimal-leading-zero);');
+    expect(globals).toContain('content: "H2 · SUMMARY";');
+    expect(globals).toContain("@media (max-width: 639px)");
+    expect(globals).toContain("@media print");
+    expect(publicShare).not.toContain("edgeever-note-rich-editor");
+    expect(phonePreview).not.toContain("edgeever-note-rich-editor");
+    expect(printAppearance).not.toContain("edgeever-note-rich-editor");
+  });
+
+  test("keeps H1-H6 heading scale >= body size and synchronized across editor, print, export, and preset themes", () => {
+    expect(NOTE_PROSE_HEADING_SCALE).toEqual({
+      h1: 1.875,
+      h2: 1.5,
+      h3: 1.25,
+      h4: 1.125,
+      h5: 1.0625,
+      h6: 1,
+    });
+
+    const globals = readStyle("./globals.css");
+    const printCss = readStyle("./note-print.css");
+    const exportCss = readStyle("./note-html-export.css");
+    const proseStyles = readStyle("./note-prose-styles.css");
+
+    for (const [tag, scale] of Object.entries(NOTE_PROSE_HEADING_SCALE)) {
+      expect(scale).toBeGreaterThanOrEqual(1);
+      expect(declarationsForSelector(globals, `.ProseMirror ${tag}`)).toContain(`font-size: ${scale}em;`);
+      expect(declarationsForSelector(printCss, `.edgeever-print-content ${tag}`)).toContain(`font-size: ${scale}em;`);
+      expect(declarationsForSelector(exportCss, `.edgeever-html-content ${tag}`)).toContain(`font-size: ${scale}rem;`);
+
+      for (const filename of PRESET_THEME_FILES) {
+        const themeCss = readStyle(`./editor-themes/${filename}`);
+        expect(declarationsForSelector(themeCss, `.ProseMirror ${tag}`)).toContain(`font-size: ${scale}em;`);
+      }
+    }
+
+    expect(proseStyles).toContain("calc(var(--editor-body-font-size, 16px) * 1.5)");
+    expect(proseStyles).toContain("calc(var(--editor-body-font-size, 16px) * 1.25)");
+    expect(proseStyles).toContain("calc(var(--editor-body-font-size, 16px) * 1.125)");
+  });
+
+  test("keeps table header font size proportional to body size across web, mobile web, and print", () => {
+    const globals = readStyle("./globals.css");
+    const mobileEditor = readStyle("./mobile-markdown-editor.css");
+    const printCss = readStyle("./note-print.css");
+
+    expect(declarationsForSelector(globals, ".ProseMirror th")).toContain("font-size: 1em;");
+    expect(declarationsForSelector(mobileEditor, ".edgeever-mobile-tiptap-content th")).toContain("font-size: 1em;");
+    expect(declarationsForSelector(printCss, ".edgeever-print-content th")).toContain("font-size: 1em;");
   });
 
 });

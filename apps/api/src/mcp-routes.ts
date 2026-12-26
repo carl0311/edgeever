@@ -12,7 +12,8 @@ import {
   type JsonRpcRequest,
 } from "./mcp-json-rpc";
 import { MCP_TOOLS } from "./mcp-tools";
-import { posterToolImage } from "./poster-tool-output";
+import { mcpToolAudio, posterToolImage } from "./poster-tool-output";
+import { resolvePublicRequestOrigin } from "./request-origin";
 
 const MODERN_MCP_PROTOCOL_VERSION = "2026-07-28" as const;
 const LEGACY_MCP_PROTOCOL_VERSIONS = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"] as const;
@@ -157,6 +158,9 @@ export const validateMcpHttpRequest = (payload: unknown, headers: Headers): McpH
   return { era: "modern", protocolVersion: MODERN_MCP_PROTOCOL_VERSION };
 };
 
+const hasBearerCredential = (context: AppContext) =>
+  /^Bearer\s+\S/i.test(context.req.header("Authorization") ?? "");
+
 export const handleMcpMessage = async (
   context: AppContext,
   payload: unknown,
@@ -179,7 +183,13 @@ export const handleMcpMessage = async (
   const auth = await dependencies.authenticateRequest(context, true);
   if (!auth) {
     return {
-      body: jsonRpcError(request.id ?? null, -32001, "Authentication required"),
+      body: jsonRpcError(
+        request.id ?? null,
+        -32001,
+        hasBearerCredential(context)
+          ? "Invalid or revoked API token. Create a new token in EdgeEver settings."
+          : "Authentication required. Send an EdgeEver API token as \"Authorization: Bearer <token>\".",
+      ),
       status: 401,
     };
   }
@@ -247,12 +257,15 @@ export const handleMcpMessage = async (
     try {
       const result = await dependencies.callTool(context, auth, name, asRecord(params.arguments));
       const visual = posterToolImage(name, result);
+      const audio = visual ? null : mcpToolAudio(name, result);
+      const structuredContent = visual?.metadata ?? audio?.metadata ?? result;
       const toolResult = {
         content: [
-          { type: "text", text: JSON.stringify(visual?.metadata ?? result, null, 2) },
+          { type: "text", text: JSON.stringify(structuredContent, null, 2) },
           ...(visual ? [{ type: "image", ...visual.image }] : []),
+          ...(audio ? [{ type: "audio", ...audio.audio }] : []),
         ],
-        structuredContent: visual?.metadata ?? result,
+        structuredContent,
         isError: false,
       };
       return {
@@ -331,7 +344,15 @@ export const registerMcpRoutes = (
     const result = await handleMcpMessage(context, payload, dependencies, validation.era);
     if (!result) return new Response(null, { status: 202 });
     if (result.status === 401) {
-      context.header("WWW-Authenticate", 'Bearer realm="EdgeEver MCP"');
+      // RFC 6750 + RFC 9728: point OAuth clients to protected resource metadata
+      // while distinguishing missing credentials from rejected bearer tokens.
+      const resourceMetadata = `${resolvePublicRequestOrigin(context)}/.well-known/oauth-protected-resource/mcp`;
+      context.header(
+        "WWW-Authenticate",
+        hasBearerCredential(context)
+          ? `Bearer realm="EdgeEver MCP", resource_metadata="${resourceMetadata}", error="invalid_token"`
+          : `Bearer realm="EdgeEver MCP", resource_metadata="${resourceMetadata}"`,
+      );
     }
     return context.json(result.body, result.status as 200);
   });

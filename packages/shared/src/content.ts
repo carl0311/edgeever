@@ -4,6 +4,7 @@ import {
   type CreateEdgeEverDocumentExtensionsOptions,
 } from "./document-extensions";
 import { MERGE_DIVIDER_NODE_TYPE } from "./merge-divider";
+import { DEFAULT_MEMO_TITLE } from "./memo-title";
 import { PDF_ATTACHMENT_NODE_TYPE, upgradeStandalonePdfLinks } from "./pdf-attachment";
 import { FILE_ATTACHMENT_NODE_TYPE, upgradeStandaloneFileLinks } from "./file-attachment";
 import {
@@ -13,13 +14,33 @@ import {
 } from "./mathematics-markdown";
 import { projectNativeUnknownContentForMarkdown } from "./mobile-content-compatibility";
 import { PLUGIN_EMBED_NODE_TYPE } from "./plugin-embed";
+import { VIDEO_EMBED_NODE_TYPE } from "./video-embed";
+import { EMBEDDED_CANVAS_NODE_TYPE } from "./embedded-canvas";
+import { BOOKMARK_CARD_NODE_TYPE } from "./bookmark-card";
 import { NEW_IMAGE_WIDTH_PERCENT, parseImageWidth } from "./image-display";
-import { IMAGE_GALLERY_NODE_TYPE, groupConsecutiveImagesIntoGalleries, normalizeImageGalleries } from "./image-gallery";
+import { IMAGE_GALLERY_NODE_TYPE, groupConsecutiveImagesIntoGalleries, normalizeImageGalleries, prepareImageListsForMarkdown } from "./image-gallery";
 import { EMPTY_EXTERNAL_LINK_NODE_TYPE } from "./empty-external-link";
 import { FRONT_MATTER_LANGUAGE, createFrontMatterNode, getFrontMatterSource, splitMarkdownFrontMatter } from "./front-matter";
+import { splitMarkdownParseChunks } from "./markdown-block-start";
+import { createEdgeEverMarked } from "./markdown-options";
+import { normalizeCodeBlockTitle, parseCodeBlockFenceInfo } from "./code-block";
 
 export { PluginEmbed, PLUGIN_EMBED_NODE_TYPE, pluginEmbedToMarkdown, normalizePluginEmbedAttributes } from "./plugin-embed";
 export type { PluginEmbedAttributes } from "./plugin-embed";
+
+export {
+  VideoEmbed,
+  VIDEO_EMBED_NODE_TYPE,
+  VIDEO_EMBED_MARKDOWN_MARKER,
+  VIDEO_EMBED_PROVIDERS,
+  VIDEO_EMBED_ALLOWED_IFRAME_HOSTS,
+  parseExternalVideoUrl,
+  isBilibiliShortVideoUrl,
+  isAllowedVideoEmbedIframeSrc,
+  normalizeVideoEmbedAttributes,
+  videoEmbedToMarkdown,
+} from "./video-embed";
+export type { ParsedExternalVideo, VideoEmbedAttributes, VideoEmbedProvider } from "./video-embed";
 
 export {
   BLOCK_MATH_NODE_TYPE,
@@ -54,6 +75,33 @@ export {
 } from "./file-attachment";
 export type { FileDisplayMode } from "./file-attachment";
 
+export {
+  EmbeddedCanvas,
+  EMBEDDED_CANVAS_NODE_TYPE,
+  EMBEDDED_CANVAS_KINDS,
+  EMBEDDED_CANVAS_SCENE_FILENAME,
+  EMBEDDED_CANVAS_PREVIEW_FILENAME,
+  isEmbeddedCanvasKind,
+  isEmbeddedCanvasInternalResourceFilename,
+  defaultEmbeddedCanvasLabel,
+  resolveEmbeddedCanvasPreviewSrc,
+  normalizeEmbeddedCanvasAttributes,
+  embeddedCanvasFallbackMarkdown,
+  listEmbeddedCanvasNodes,
+  listEmbeddedCanvasResourceIds,
+} from "./embedded-canvas";
+export type { EmbeddedCanvasAttributes, EmbeddedCanvasKind } from "./embedded-canvas";
+
+export {
+  BookmarkCard,
+  BOOKMARK_CARD_NODE_TYPE,
+  BOOKMARK_CARD_MARKDOWN_MARKER,
+  parseExternalBookmarkUrl,
+  normalizeBookmarkCardAttributes,
+  bookmarkCardToMarkdown,
+} from "./bookmark-card";
+export type { BookmarkCardAttributes, BookmarkLinkPreview } from "./bookmark-card";
+
 export type TiptapTextNode = {
   type: "text";
   text: string;
@@ -76,16 +124,12 @@ export type TiptapDoc = {
   content: TiptapNode[];
 };
 
-export const DEFAULT_MEMO_TITLE = "无标题笔记";
-
-/**
- * Title to show for a note. Untitled notes are stored with the zh-CN default
- * title, so it is replaced by the reader's localized label like an empty one.
- */
-export const getMemoDisplayTitle = (title: string | null | undefined, untitledLabel: string) => {
-  const trimmed = title?.trim() ?? "";
-  return trimmed && trimmed !== DEFAULT_MEMO_TITLE ? trimmed : untitledLabel;
-};
+export {
+  DEFAULT_MEMO_TITLE,
+  formatMemoCreatedAtLabel,
+  getMemoDisplayTitle,
+  getMemoDisplayTitleWithCreatedAt,
+} from "./memo-title";
 
 export const resolveMergedMemoTitle = (
   inputTitle: string | null | undefined,
@@ -111,6 +155,7 @@ export const emptyDoc = (): TiptapDoc => ({
 export const createEdgeEverMarkdownManager = (
   options: CreateEdgeEverDocumentExtensionsOptions,
 ) => new MarkdownManager({
+  marked: createEdgeEverMarked(),
   extensions: createEdgeEverDocumentExtensions({
     ...options,
     markdown: true,
@@ -121,7 +166,14 @@ const markdownManager = createEdgeEverMarkdownManager({
   mathematics: createEdgeEverMarkdownMathematics(),
 });
 
-const PROTECTED_MARKDOWN_SEGMENT = /(```[\s\S]*?```|~~~[\s\S]*?~~~|\$\$[\s\S]*?\$\$)/g;
+// The closing delimiter must be as long as the opening one, so a longer fence can contain shorter ones.
+// A run is only tried at its full length; otherwise a long unclosed run backtracks through the whole note.
+const PROTECTED_MARKDOWN_SEGMENT = /(((?<!`)`{3,}(?!`)|(?<!~)~{3,}(?!~)|\$\$)[\s\S]*?\2)/g;
+// Legacy TipTap versions serialized 2+ consecutive empty paragraphs as
+// `\n\n\n\n&nbsp;` (4 newlines for the first empty paragraph + `&nbsp;` for
+// each additional one). Collapse that leading 4-newline prefix to 3 newlines
+// before blank-line expansion so legacy notes keep their exact blank-line count.
+const LEGACY_TIPTAP_EMPTY_PAIR = /([^\n])\n\n\n\n(?=(?:&nbsp;|\u00A0)(?:$|\n))/g;
 
 /**
  * CommonMark treats one or more blank lines as a single paragraph break, so two
@@ -130,11 +182,15 @@ const PROTECTED_MARKDOWN_SEGMENT = /(```[\s\S]*?```|~~~[\s\S]*?~~~|\$\$[\s\S]*?\
  * code or display-math blocks.
  */
 const expandExtraBlankLinesForParse = (markdown: string) =>
-  markdown.split(PROTECTED_MARKDOWN_SEGMENT).map((segment) => {
+  markdown.split(PROTECTED_MARKDOWN_SEGMENT).map((segment, index) => {
+    // split() also returns the captured delimiter: [text, protected, delimiter, text, ...].
+    if (index % 3 === 2) return "";
     if (segment.startsWith("```") || segment.startsWith("~~~") || segment.startsWith("$$")) {
       return segment;
     }
-    return segment.replace(/\n{3,}/g, (run) => "\n\n".repeat(run.length - 1));
+    return segment
+      .replace(LEGACY_TIPTAP_EMPTY_PAIR, "$1\n\n\n")
+      .replace(/\n{3,}/g, (run) => "\n\n".repeat(run.length - 1));
   }).join("");
 
 const withDefaultImageWidths = (node: TiptapNode): TiptapNode => {
@@ -146,6 +202,16 @@ const withDefaultImageWidths = (node: TiptapNode): TiptapNode => {
   return { ...next, attrs: { ...next.attrs, width: NEW_IMAGE_WIDTH_PERCENT } };
 };
 
+// Long notes are split into pieces. marked otherwise copies the rest of the
+// note after every paragraph, and that copy blocks the single-threaded server.
+const parseMarkdownBody = (markdown: string): TiptapNode[] => {
+  const chunks = splitMarkdownParseChunks(markdown);
+  if (chunks.length <= 1) {
+    return (markdownManager.parse(markdown) as TiptapDoc).content ?? [];
+  }
+  return chunks.flatMap((chunk) => (markdownManager.parse(chunk) as TiptapDoc).content ?? []);
+};
+
 export const markdownToDoc = (markdown: string): TiptapDoc => {
   const normalized = markdown.replace(/\r\n?/g, "\n");
   if (!normalized) {
@@ -153,12 +219,12 @@ export const markdownToDoc = (markdown: string): TiptapDoc => {
   }
 
   const header = splitMarkdownFrontMatter(normalized);
-  const parsed = markdownManager.parse(expandExtraBlankLinesForParse(header?.body ?? normalized)) as TiptapDoc;
+  const content = parseMarkdownBody(expandExtraBlankLinesForParse(header?.body ?? normalized));
   return {
-    ...parsed,
+    type: "doc",
     content: [...(header ? [createFrontMatterNode(header.source)] : []),
-      ...groupConsecutiveImagesIntoGalleries(parsed.content.map(withDefaultImageWidths)),
-      ...(header && !parsed.content.length ? [{ type: "paragraph" }] : [])],
+      ...groupConsecutiveImagesIntoGalleries(content.map(withDefaultImageWidths)),
+      ...(header && !content.length ? [{ type: "paragraph" }] : [])],
   };
 };
 
@@ -186,6 +252,38 @@ const upgradeMathCodeFences = (doc: TiptapDoc): TiptapDoc => {
   return content.some((node, index) => node !== doc.content[index]) ? { ...doc, content } : doc;
 };
 
+/** Split legacy fence info strings such as `python title="old.py"` stored in language. */
+const upgradeLegacyCodeBlockInfo = (doc: TiptapDoc): TiptapDoc => {
+  const visit = (node: TiptapNode): TiptapNode => {
+    let next = node;
+    if (node.type === "codeBlock" && typeof node.attrs?.language === "string"
+      && /\btitle=/i.test(node.attrs.language)) {
+      const { language, title } = parseCodeBlockFenceInfo(node.attrs.language);
+      const nextTitle = normalizeCodeBlockTitle(node.attrs.title) || title || null;
+      if (node.attrs.language !== (language ?? null) || (node.attrs.title ?? null) !== nextTitle) {
+        next = { ...node, attrs: { ...node.attrs, language, title: nextTitle } };
+      }
+    }
+    if (!next.content) return next;
+    const content = next.content.map(visit);
+    return content.some((child, index) => child !== next.content?.[index]) ? { ...next, content } : next;
+  };
+  const content = doc.content.map(visit);
+  return content.some((node, index) => node !== doc.content[index]) ? { ...doc, content } : doc;
+};
+
+// Older desktop writes stored each nonblank Markdown line as a literal paragraph.
+// Match that exact shape before treating rules or images as omitted formatting.
+const isLegacyDesktopLineDocument = (doc: TiptapDoc, markdown: string) => {
+  const lines = markdown.split(/\r?\n/).filter((line) => line.trim());
+  return lines.length === doc.content.length && doc.content.every((node, index) => {
+    const text = node.content?.[0];
+    return node.type === "paragraph" && Object.keys(node).length === 2
+      && node.content?.length === 1 && text?.type === "text"
+      && Object.keys(text).length === 2 && "text" in text && text.text === lines[index];
+  });
+};
+
 /**
  * Recovers Markdown features that an older editor schema could not persist in
  * contentJson. The stored Markdown remains the compatibility source in that
@@ -197,9 +295,9 @@ export const resolveMemoContentDoc = (
   contentMarkdown: string | null | undefined
 ): TiptapDoc => {
   const currentDoc = contentJson && Array.isArray(contentJson.content)
-    ? upgradeMathCodeFences(normalizeImageGalleries(
+    ? upgradeMathCodeFences(upgradeLegacyCodeBlockInfo(normalizeImageGalleries(
         upgradeStandaloneFileLinks(upgradeStandalonePdfLinks(upgradeLegacyAttachmentLinks(contentJson))),
-      ))
+      )))
     : emptyDoc();
   if (getFrontMatterSource(currentDoc) !== null) return currentDoc;
   if (
@@ -210,6 +308,9 @@ export const resolveMemoContentDoc = (
     docContainsNodeType(currentDoc, IMAGE_GALLERY_NODE_TYPE) ||
     docContainsNodeType(currentDoc, MERGE_DIVIDER_NODE_TYPE) ||
     docContainsNodeType(currentDoc, PLUGIN_EMBED_NODE_TYPE) ||
+    docContainsNodeType(currentDoc, VIDEO_EMBED_NODE_TYPE) ||
+    docContainsNodeType(currentDoc, EMBEDDED_CANVAS_NODE_TYPE) ||
+    docContainsNodeType(currentDoc, BOOKMARK_CARD_NODE_TYPE) ||
     docContainsNodeType(currentDoc, BLOCK_MATH_NODE_TYPE) ||
     docContainsNodeType(currentDoc, INLINE_MATH_NODE_TYPE)
     || docContainsNodeType(currentDoc, PDF_ATTACHMENT_NODE_TYPE)
@@ -233,10 +334,14 @@ export const resolveMemoContentDoc = (
   return docContainsNodeType(markdownDoc, "table")
     || docContainsNodeType(markdownDoc, "taskList")
     || docContainsNodeType(markdownDoc, MERGE_DIVIDER_NODE_TYPE)
+    || docContainsNodeType(markdownDoc, VIDEO_EMBED_NODE_TYPE)
+    || docContainsNodeType(markdownDoc, BOOKMARK_CARD_NODE_TYPE)
     || docContainsNodeType(markdownDoc, BLOCK_MATH_NODE_TYPE)
     || docContainsNodeType(markdownDoc, INLINE_MATH_NODE_TYPE)
     || docContainsNodeType(markdownDoc, EMPTY_EXTERNAL_LINK_NODE_TYPE)
     || docContainsNodeType(markdownDoc, "details")
+    || ((docContainsNodeType(markdownDoc, "horizontalRule") || docContainsNodeType(markdownDoc, "image"))
+      && isLegacyDesktopLineDocument(currentDoc, contentMarkdown))
     || !docToText(currentDoc)
     ? markdownDoc
     : currentDoc;
@@ -314,6 +419,30 @@ export const docToText = (doc: unknown): string => {
       if (label) pieces.push(label);
     }
 
+    if (current.type === VIDEO_EMBED_NODE_TYPE || current.type === BOOKMARK_CARD_NODE_TYPE) {
+      const label = getStringAttr(current.attrs, "title")
+        || getStringAttr(current.attrs, "resolvedUrl")
+        || getStringAttr(current.attrs, "url");
+      if (label) pieces.push(label);
+    }
+
+    if (current.type === BOOKMARK_CARD_NODE_TYPE) {
+      const title = getStringAttr(current.attrs, "title") || getStringAttr(current.attrs, "url");
+      const description = getStringAttr(current.attrs, "description");
+      if (title) pieces.push(title);
+      if (description) pieces.push(description);
+    }
+
+    if (current.type === EMBEDDED_CANVAS_NODE_TYPE) {
+      const title = getStringAttr(current.attrs, "title");
+      if (title) pieces.push(title);
+      if (Array.isArray(current.attrs?.texts)) {
+        for (const entry of current.attrs.texts) {
+          if (typeof entry === "string" && entry.trim()) pieces.push(entry.trim());
+        }
+      }
+    }
+
     if (current.type === BLOCK_MATH_NODE_TYPE || current.type === INLINE_MATH_NODE_TYPE) {
       const latex = getStringAttr(current.attrs, "latex");
       if (latex) {
@@ -372,6 +501,30 @@ export const countMemoCharacters = (doc: unknown): number => {
       if (label) pieces.push(label);
     }
 
+    if (current.type === VIDEO_EMBED_NODE_TYPE || current.type === BOOKMARK_CARD_NODE_TYPE) {
+      const label = getStringAttr(current.attrs, "title")
+        || getStringAttr(current.attrs, "resolvedUrl")
+        || getStringAttr(current.attrs, "url");
+      if (label) pieces.push(label);
+    }
+
+    if (current.type === BOOKMARK_CARD_NODE_TYPE) {
+      const title = getStringAttr(current.attrs, "title") || getStringAttr(current.attrs, "url");
+      const description = getStringAttr(current.attrs, "description");
+      if (title) pieces.push(title);
+      if (description) pieces.push(description);
+    }
+
+    if (current.type === EMBEDDED_CANVAS_NODE_TYPE) {
+      const title = getStringAttr(current.attrs, "title");
+      if (title) pieces.push(title);
+      if (Array.isArray(current.attrs?.texts)) {
+        for (const entry of current.attrs.texts) {
+          if (typeof entry === "string" && entry.trim()) pieces.push(entry.trim());
+        }
+      }
+    }
+
     if (Array.isArray(current.content)) {
       for (const child of current.content) {
         walk(child);
@@ -387,6 +540,71 @@ export const countMemoCharacters = (doc: unknown): number => {
   return characters.reduce((count, character) => count + (/^\s+$/u.test(character) ? 0 : 1), 0);
 };
 
+const isEmptyParagraphNode = (node: TiptapNode | TiptapTextNode) =>
+  node.type === "paragraph" && (!Array.isArray(node.content) || node.content.length === 0);
+
+/**
+ * Serialize top-level empty paragraphs as clean newline runs matching
+ * `expandExtraBlankLinesForParse`: `k` empty paragraphs between blocks emit
+ * `k + 2` newlines (and `k + 1` at document edges), avoiding TipTap's default
+ * `\n\n\n\n` + `&nbsp;` encoding that inflated blank lines on re-parse.
+ */
+const serializeDocMarkdown = (doc: TiptapDoc): string => {
+  const nodes = doc.content;
+  if (!nodes.some(isEmptyParagraphNode)) {
+    return markdownManager.serialize(doc as Parameters<typeof markdownManager.serialize>[0]);
+  }
+
+  let leadingEmpty = 0;
+  let pendingEmpty = 0;
+  let currentRun: TiptapNode[] = [];
+  const blocks: Array<{ markdown: string; emptyBefore: number }> = [];
+
+  const flushRun = () => {
+    if (currentRun.length === 0) return;
+    const serialized = markdownManager.serialize(
+      { type: "doc", content: currentRun } as Parameters<typeof markdownManager.serialize>[0],
+    );
+    currentRun = [];
+    if (!serialized) return;
+    if (blocks.length === 0) {
+      leadingEmpty = pendingEmpty;
+      blocks.push({ markdown: serialized, emptyBefore: 0 });
+    } else {
+      blocks.push({ markdown: serialized, emptyBefore: pendingEmpty });
+    }
+    pendingEmpty = 0;
+  };
+
+  for (const node of nodes) {
+    if (isEmptyParagraphNode(node)) {
+      flushRun();
+      pendingEmpty += 1;
+    } else {
+      currentRun.push(node);
+    }
+  }
+  flushRun();
+
+  if (blocks.length === 0) {
+    return "";
+  }
+
+  const trailingEmpty = pendingEmpty;
+  let output = leadingEmpty > 0 ? "\n".repeat(leadingEmpty + 1) : "";
+  for (let index = 0; index < blocks.length; index += 1) {
+    const block = blocks[index]!;
+    if (index > 0) {
+      output += "\n".repeat(block.emptyBefore + 2);
+    }
+    output += block.markdown;
+  }
+  if (trailingEmpty > 0) {
+    output += "\n".repeat(trailingEmpty + 1);
+  }
+  return output;
+};
+
 export const docToMarkdown = (doc: unknown): string => {
   if (!doc || typeof doc !== "object") {
     return "";
@@ -400,11 +618,10 @@ export const docToMarkdown = (doc: unknown): string => {
 
   const properties = getFrontMatterSource(doc as TiptapDoc);
   const body = properties === null ? doc : { ...doc, content: root.content.slice(1) };
-  const serializableDoc = protectLiteralDollarPairs(projectNativeUnknownContentForMarkdown(
+  const serializableDoc = protectLiteralDollarPairs(prepareImageListsForMarkdown(projectNativeUnknownContentForMarkdown(
     stripEditorOnlyNodes(body) as TiptapDoc
-  ));
-  const markdown = markdownManager
-    .serialize(serializableDoc as Parameters<typeof markdownManager.serialize>[0])
+  ))) as TiptapDoc;
+  const markdown = serializeDocMarkdown(serializableDoc)
     .replaceAll(LITERAL_DOLLAR_PLACEHOLDER, "\\$");
   return properties === null ? markdown : `---\n${properties}\n---\n\n${markdown}`;
 };

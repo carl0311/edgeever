@@ -14,6 +14,15 @@
   "platformZhihu": {
     "message": "知乎"
   },
+  "saveBookmark": {
+    "message": "ブックマークを保存"
+  },
+  "defaultCaptureMode": {
+    "message": "既定の保存方法"
+  },
+  "savingBookmark": {
+    "message": "ブックマークを保存中…"
+  },
   "saveCurrentPage": {
     "message": "このページを取り込む"
   },
@@ -28,6 +37,9 @@
   },
   "savedToEdgeEver": {
     "message": "EdgeEver に保存しました。"
+  },
+  "savedImagesInBackground": {
+    "message": "EdgeEver に保存しました。画像はバックグラウンドで保存しています…"
   },
   "saveFailed": {
     "message": "保存に失敗しました。"
@@ -110,6 +122,12 @@
   "projectAndSource": {
     "message": "GitHub のプロジェクトとソース"
   },
+  "agplLicense": {
+    "message": "AGPL-3.0 ライセンス"
+  },
+  "legalNotice": {
+    "message": "Copyright © 2026 EdgeEver Contributors · AGPL-3.0 のもとで無保証にて提供されます。"
+  },
   "reportIssue": {
     "message": "問題を報告"
   },
@@ -152,6 +170,9 @@
         "content": "$1"
       }
     }
+  },
+  "discourseLoadedPosts": {
+    "message": "保存時に読み込まれていた投稿"
   },
   "sourceLabel": {
     "message": "出典"
@@ -507,6 +528,9 @@
   "videoNotRead": {
     "message": "この動画を読み取れませんでした。"
   },
+  "feishuEmbeddedMedia": {
+    "message": "埋め込みメディア"
+  },
   "videoSourceLabel": {
     "message": "出典"
   },
@@ -787,5 +811,70 @@
   },
   "modelDirectDenied": {
     "message": "Model access was not granted."
+  },
+  "regionSelect": {
+    "message": "範囲を選択"
+  },
+  "regionPickerTitle": {
+    "message": "クリップする範囲を選択"
+  },
+  "regionPickHint": {
+    "message": "マウスを動かして内容をクリックします。Esc でキャンセル。"
+  },
+  "regionSelected": {
+    "message": "範囲を選択済み"
+  },
+  "regionAdjustHint": {
+    "message": "← → 拡大 / 縮小 · ↑ ↓ 隣の範囲 · Enter で保存"
+  },
+  "regionExpand": {
+    "message": "拡大"
+  },
+  "regionShrink": {
+    "message": "縮小"
+  },
+  "regionReselect": {
+    "message": "選び直す"
+  },
+  "regionSave": {
+    "message": "EdgeEver に保存"
+  },
+  "regionCancel": {
+    "message": "キャンセル"
+  },
+  "regionEmpty": {
+    "message": "この範囲は空か、すでに削除されています。選び直してください。"
+  },
+  "organizeClip": {
+    "message": "整理"
+  },
+  "clipNotebook": {
+    "message": "ノートブック"
+  },
+  "clipTags": {
+    "message": "タグ"
+  },
+  "addClipTag": {
+    "message": "タグを追加"
+  },
+  "removeClipTag": {
+    "message": "$TAG$ を削除",
+    "placeholders": {
+      "tag": {
+        "content": "$1"
+      }
+    }
+  },
+  "applyClipChanges": {
+    "message": "変更を保存"
+  },
+  "clipUpdated": {
+    "message": "変更を保存しました。"
+  },
+  "clipInstanceChanged": {
+    "message": "このクリップを保存したインスタンスに切り替えてください。"
+  },
+  "clipEditorFailed": {
+    "message": "編集画面を開けませんでした。"
   }
 }

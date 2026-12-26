@@ -3,7 +3,11 @@ import type { TiptapDoc, TiptapMark, TiptapNode, TiptapTextNode } from "./conten
 import { FILE_ATTACHMENT_NODE_TYPE } from "./file-attachment";
 import { PDF_ATTACHMENT_NODE_TYPE } from "./pdf-attachment";
 import { PLUGIN_EMBED_NODE_TYPE } from "./plugin-embed";
+import { VIDEO_EMBED_NODE_TYPE } from "./video-embed";
+import { EMBEDDED_CANVAS_NODE_TYPE } from "./embedded-canvas";
+import { BOOKMARK_CARD_NODE_TYPE } from "./bookmark-card";
 import { EMPTY_EXTERNAL_LINK_NODE_TYPE } from "./empty-external-link";
+import type { SupportedLocale } from "./i18n/locales";
 
 export const UNSUPPORTED_BLOCK_NODE_TYPE = "edgeeverUnsupportedBlock" as const;
 export const UNSUPPORTED_INLINE_NODE_TYPE = "edgeeverUnsupportedInline" as const;
@@ -41,6 +45,7 @@ export const NATIVE_EDITOR_NODE_TYPES = new Set<string>([
   "edgeeverMergeDivider",
   "edgeeverVideoNote",
   EMPTY_EXTERNAL_LINK_NODE_TYPE,
+  BOOKMARK_CARD_NODE_TYPE,
   "inlineMath",
   "blockMath",
   ...FALLBACK_NODE_TYPES,
@@ -61,6 +66,8 @@ const MARKDOWN_EDITOR_NODE_TYPES = new Set<string>([
   FILE_ATTACHMENT_NODE_TYPE,
   PDF_ATTACHMENT_NODE_TYPE,
   PLUGIN_EMBED_NODE_TYPE,
+  VIDEO_EMBED_NODE_TYPE,
+  EMBEDDED_CANVAS_NODE_TYPE,
 ]);
 
 const INLINE_PARENT_TYPES = new Set<string>(["paragraph", "heading"]);
@@ -71,16 +78,26 @@ const isTextNode = (node: TiptapNode | TiptapTextNode): node is TiptapTextNode =
 const getOriginalType = (attrs: Record<string, unknown> | undefined) =>
   typeof attrs?.originalType === "string" ? attrs.originalType : "unknown";
 
-const getFallbackLabel = (type: string, locale?: "zh-CN" | "en-US" | "ja" | "pl") => {
-  if (locale === "zh-CN") return `暂不支持的内容：${type}`;
-  if (locale === "ja") return `未対応のコンテンツ: ${type}`;
-  if (locale === "pl") return `Nieobsługiwana zawartość: ${type}`;
-  return `Unsupported content: ${type}`;
+// Placeholder text is stored in node attrs by the native editors, which cannot load the
+// lazily bundled web catalogs here, so the prefixes are keyed by locale code instead.
+const UNSUPPORTED_CONTENT_PREFIX: Record<SupportedLocale, string> = {
+  "zh-CN": "暂不支持的内容：",
+  "zh-TW": "暫不支援的內容：",
+  "en-US": "Unsupported content: ",
+  ja: "未対応のコンテンツ: ",
+  pl: "Nieobsługiwana zawartość: ",
+  ru: "Неподдерживаемое содержимое: ",
+  es: "Contenido no admitido: ",
+  de: "Nicht unterstützter Inhalt: ",
+  fr: "Contenu non pris en charge : ",
 };
+
+const getFallbackLabel = (type: string, locale?: SupportedLocale) =>
+  `${UNSUPPORTED_CONTENT_PREFIX[locale ?? "en-US"]}${type}`;
 
 const fallbackAttrs = (
   node: TiptapNode | TiptapTextNode,
-  locale?: "zh-CN" | "en-US" | "ja" | "pl",
+  locale?: SupportedLocale,
 ) => ({
   originalType: node.type,
   originalJson: JSON.stringify(node),
@@ -228,7 +245,7 @@ const prepareTextNode = (node: TiptapTextNode): TiptapTextNode => {
  */
 export const prepareNativeEditorContent = (
   doc: TiptapDoc,
-  locale?: "zh-CN" | "en-US" | "ja" | "pl",
+  locale?: SupportedLocale,
 ): TiptapDoc => {
   const visit = (
     node: TiptapNode | TiptapTextNode,
@@ -306,6 +323,9 @@ export const projectNativeUnknownContentForMarkdown = (doc: TiptapDoc): TiptapDo
     if (!MARKDOWN_EDITOR_NODE_TYPES.has(node.type) || FALLBACK_NODE_TYPES.has(node.type)) {
       const structuralNode = node as TiptapNode;
       const original = FALLBACK_NODE_TYPES.has(node.type) ? parseOriginalNode(structuralNode.attrs) : structuralNode;
+      if (original && !FALLBACK_NODE_TYPES.has(original.type) && MARKDOWN_EDITOR_NODE_TYPES.has(original.type)) {
+        return original;
+      }
       const type = original?.type ?? getOriginalType(structuralNode.attrs);
       const text = original ? collectText(original) : "";
       const label = text || getFallbackLabel(type);

@@ -1,8 +1,11 @@
-import { describe, expect, test } from "bun:test";
+import { describe, expect, spyOn, test } from "bun:test";
 import { globSync, readFileSync } from "node:fs";
 import { Database } from "bun:sqlite";
 import { claimPosterRender } from "./poster-render-service";
+import { SharedTableMigration } from "./table-storage-migration";
 import { registerPosterRenderRoutes } from "./poster-render-routes";
+import { PosterRenderEvents } from "./cloudflare-poster-render-events";
+import { POSTER_RENDER_AVAILABLE } from "@edgeever/shared/poster-render-events";
 import { Hono } from "hono";
 import { callMcpTool } from "./index.ts";
 import { createPosterDocument, serializePosterDocument, parsePosterDocument, addTableField, parseDiagramDocument, parseInfographicDocument, parseTableDocument, serializeTableDocument, createDefaultTableDocument } from "@edgeever/shared";
@@ -22,13 +25,15 @@ class SqliteD1PreparedStatement {
     return { results: this.db.query(this.sql).all(...this.bindings), success: true, meta: {} };
   }
 
-  async first() {
-    return this.db.query(this.sql).get(...this.bindings) ?? null;
+  async first(columnName) {
+    const row = this.db.query(this.sql).get(...this.bindings) ?? null;
+    if (row === null || columnName === undefined) return row;
+    return row[columnName] ?? null;
   }
 
   async run() {
-    this.db.query(this.sql).run(...this.bindings);
-    return { success: true, meta: {} };
+    const result = this.db.query(this.sql).run(...this.bindings);
+    return { results: [], success: true, meta: { changes: result?.changes ?? 0 } };
   }
 }
 
@@ -42,8 +47,10 @@ class SqliteD1Database {
   }
 
   async batch(statements) {
-    return this.db.transaction(() => statements.map((statement) =>
-      this.db.query(statement.sql).run(...statement.bindings)))();
+    return this.db.transaction(() => statements.map((statement) => {
+      const result = this.db.query(statement.sql).run(...statement.bindings);
+      return { results: [], success: true, meta: { changes: result?.changes ?? 0 } };
+    }))();
   }
 }
 
@@ -75,6 +82,246 @@ const createFixture = (scopes = ["read:memos", "write:memos"]) => {
 };
 
 describe("MCP template and AI instruction management", () => {
+  test("search snippets expose bounded body matches and preserve summary and access rules", async () => {
+    const { sqlite, auth, context } = createFixture();
+    sqlite.query("INSERT INTO notebooks (id, workspace_id, name) VALUES ('nb_search', 'ws_mcp', 'Search')").run();
+    const call = (tool, args) => callMcpTool(context, auth, tool, args);
+    const create = args => call("create_memo", { notebookId: "nb_search", ...args });
+    const body = "行程安排😀。".repeat(200) + "退款将在七个工作日内到账。" + "其他事项😀。".repeat(100);
+    const { memo } = await create({ title: "Travel", contentMarkdown: body });
+    const summary = (await call("list_memos", {})).memos[0];
+    const found = await call("search_memos", { query: "退款" });
+    expect(found.memos).toHaveLength(1);
+    const { snippet, ...foundSummary } = found.memos[0];
+    expect(foundSummary).toEqual(summary);
+    expect(snippet).toContain("退款将在七个工作日内到账");
+    expect(Array.from(found.memos[0].snippet).length).toBeLessThanOrEqual(200);
+    expect(Buffer.from(found.memos[0].snippet).toString()).toBe(found.memos[0].snippet);
+    expect(found.memos[0].snippet).toStartWith("…");
+    expect(found.memos[0].snippet).toEndWith("…");
+    expect(found.memos[0]).not.toHaveProperty("contentText");
+
+    await create({ title: "English", contentMarkdown: "A long introduction. ".repeat(100) + "Refund POLICY applies." });
+    const english = (await call("search_memos", { query: "refund policy" })).memos[0];
+    expect(english.snippet).toContain("Refund POLICY");
+    const tokenMatch = (await call("search_memos", { query: "policy refund" })).memos[0];
+    expect(tokenMatch.snippet).toContain("Refund POLICY");
+    await create({ title: "Escaping", contentMarkdown: "Ask about refund (policy) here." });
+    expect((await call("search_memos", { query: "refund (policy) here" })).memos[0].snippet).toBe("Ask about refund (policy) here.");
+
+    await create({ title: "标题命中", tags: ["标签命中"], contentMarkdown: "Ordinary body." });
+    for (const query of ["标题命中", "标签命中"]) {
+      const result = (await call("search_memos", { query })).memos;
+      expect(result).toHaveLength(1);
+      expect(result[0]).not.toHaveProperty("snippet");
+      expect(result[0].excerpt).toBeTruthy();
+    }
+    expect((await call("search_memos", {})).memos.every(item => !("snippet" in item))).toBe(true);
+    expect((await call("list_memos", {})).memos.every(item => !("snippet" in item))).toBe(true);
+    expect((await callMcpTool(context, { ...auth, workspaceId: "ws_other" }, "search_memos", { query: "退款" })).memos).toEqual([]);
+    sqlite.query("UPDATE memos SET is_deleted = 1 WHERE id = ?").run(memo.id);
+    expect((await call("search_memos", { query: "退款" })).memos).toEqual([]);
+  });
+
+  test("snippet generation uses one bounded search read as result and dataset sizes grow", async () => {
+    const { sqlite, auth, context } = createFixture();
+    sqlite.query("INSERT INTO notebooks (id, workspace_id, name) VALUES ('nb_budget', 'ws_mcp', 'Budget')").run();
+    const contentMarkdown = "Budget preamble. ".repeat(300) + "budgetneedle refund rules.";
+    const db = context.env.storage.db;
+    for (const size of [12, 36]) {
+      for (let index = sqlite.query("SELECT count(*) AS total FROM memos").get().total; index < size; index++) {
+        await callMcpTool(context, auth, "create_memo", { notebookId: "nb_budget", title: String(index), contentMarkdown });
+      }
+      for (const limit of [1, 5, 10]) {
+        const reads = [];
+        context.env.storage.db = {
+          prepare(sql) {
+            const statement = db.prepare(sql);
+            return {
+              bind(...bindings) {
+                const bound = statement.bind(...bindings);
+                return { async all() {
+                  const result = await bound.all();
+                  reads.push({ sql, rows: result.results.length, bodyBytes: result.results.reduce((total, row) => total + Buffer.byteLength(row.content_text ?? ""), 0) });
+                  return result;
+                } };
+              },
+            };
+          },
+        };
+        const result = await callMcpTool(context, auth, "search_memos", { query: "budgetneedle", limit });
+        expect(reads).toHaveLength(1);
+        expect(reads[0].rows).toBe(limit);
+        expect(reads[0].bodyBytes).toBe(Buffer.byteLength(contentMarkdown) * limit);
+        expect(result.memos).toHaveLength(limit);
+        expect(result.memos.every(item => item.snippet.includes("budgetneedle") && Array.from(item.snippet).length <= 200)).toBe(true);
+        context.env.storage.db = db;
+      }
+    }
+  });
+
+  test("reads prose bodies as Markdown by default with an opt-in for legacy fields", async () => {
+    const { sqlite, auth, context } = createFixture();
+    sqlite.query("INSERT INTO notebooks (id, workspace_id, name) VALUES ('nb_read', 'ws_mcp', 'Reading')").run();
+    const call = (tool, args) => callMcpTool(context, auth, tool, args);
+    const contentMarkdown = "A **distinctive** prose body.";
+    const { memo } = await call("create_memo", { notebookId: "nb_read", title: "Prose", contentMarkdown });
+    const { memo: poster } = await call("create_poster_memo", { notebookId: "nb_read", title: "Poster", heading: "Heading" });
+
+    const read = await call("get_memo", { memoId: memo.id });
+    const legacy = await call("get_memo", { memoId: memo.id, format: "all" });
+    expect(legacy.memo).toMatchObject({ contentJson: expect.any(Object), contentText: "A distinctive prose body.", contentMarkdown });
+    const { contentJson, contentText, ...markdownMemo } = legacy.memo;
+    expect(read.memo).toEqual(markdownMemo);
+    expect(read.memo).toMatchObject({ id: memo.id, revision: memo.revision });
+
+    const page = await call("list_memos", { includeContent: true });
+    const legacyPage = await call("list_memos", { includeContent: true, format: "all" });
+    expect(page).toEqual({ ...legacyPage, memos: legacyPage.memos.map(item => item.id === memo.id ? markdownMemo : item) });
+    expect(page.memos.find(item => item.id === poster.id)).toHaveProperty("contentJson");
+    const first = await call("list_memos", { includeContent: true, limit: 1 });
+    expect(first).toMatchObject({ hasMore: true, nextOffset: 1 });
+    const second = await call("list_memos", { includeContent: true, limit: 1, offset: first.nextOffset });
+    expect(second).toMatchObject({ hasMore: false, nextOffset: null });
+    expect([...first.memos, ...second.memos]).toEqual(page.memos);
+
+    const summary = await call("list_memos", { format: "all" });
+    const search = await call("search_memos", { query: "distinctive" });
+    expect(summary).toEqual(await call("list_memos", {}));
+    expect(search.memos).toHaveLength(1);
+    for (const item of [...summary.memos, ...search.memos]) {
+      expect(item).not.toHaveProperty("contentMarkdown");
+      expect(item).not.toHaveProperty("contentJson");
+      expect(item).not.toHaveProperty("contentText");
+    }
+    await expect(call("get_memo", { memoId: memo.id, format: "json" })).rejects.toMatchObject({ code: "invalid_params" });
+    await expect(call("list_memos", { includeContent: true, format: "json" })).rejects.toMatchObject({ code: "invalid_params" });
+  });
+
+  test("returns Markdown-only prose bodies from create_memo and update_memo by default with format=all opt-in", async () => {
+    const { sqlite, auth, context } = createFixture();
+    sqlite.query("INSERT INTO notebooks (id, workspace_id, name) VALUES ('nb_write', 'ws_mcp', 'Writing')").run();
+    const call = (tool, args) => callMcpTool(context, auth, tool, args);
+
+    const created = await call("create_memo", {
+      notebookId: "nb_write",
+      title: "Draft",
+      contentMarkdown: "Initial **prose** body.",
+    });
+    expect(created.memo).not.toHaveProperty("contentJson");
+    expect(created.memo).not.toHaveProperty("contentText");
+    expect(created.memo).toEqual((await call("get_memo", { memoId: created.memo.id })).memo);
+
+    const createdLegacy = await call("create_memo", {
+      notebookId: "nb_write",
+      title: "Legacy Draft",
+      contentMarkdown: "Legacy **prose** body.",
+      format: "all",
+    });
+    expect(createdLegacy.memo).toMatchObject({
+      contentJson: expect.any(Object),
+      contentText: "Legacy prose body.",
+      contentMarkdown: "Legacy **prose** body.",
+    });
+
+    const countBeforeInvalidCreate = sqlite.query("SELECT count(*) AS total FROM memos").get().total;
+    await expect(call("create_memo", {
+      notebookId: "nb_write",
+      title: "Bad Format",
+      contentMarkdown: "Should not persist.",
+      format: "json",
+    })).rejects.toMatchObject({ code: "invalid_params" });
+    expect(sqlite.query("SELECT count(*) AS total FROM memos").get().total).toBe(countBeforeInvalidCreate);
+
+    const updated = await call("update_memo", {
+      memoId: created.memo.id,
+      contentMarkdown: "Updated **prose** body.",
+    });
+    expect(updated.memo).not.toHaveProperty("contentJson");
+    expect(updated.memo).not.toHaveProperty("contentText");
+    expect(updated.memo).toEqual((await call("get_memo", { memoId: created.memo.id })).memo);
+
+    const updatedLegacy = await call("update_memo", {
+      memoId: created.memo.id,
+      contentMarkdown: "Updated legacy **prose** body.",
+      format: "all",
+    });
+    expect(updatedLegacy.memo).toMatchObject({
+      contentJson: expect.any(Object),
+      contentText: "Updated legacy prose body.",
+      contentMarkdown: "Updated legacy **prose** body.",
+    });
+
+    const revisionBeforeInvalidUpdate = updatedLegacy.memo.revision;
+    await expect(call("update_memo", {
+      memoId: created.memo.id,
+      title: "Should Not Update",
+      format: "json",
+    })).rejects.toMatchObject({ code: "invalid_params" });
+    expect((await call("get_memo", { memoId: created.memo.id })).memo).toMatchObject({
+      title: "Draft",
+      revision: revisionBeforeInvalidUpdate,
+    });
+
+    const { memo: poster } = await call("create_poster_memo", {
+      notebookId: "nb_write",
+      title: "Poster",
+      heading: "Heading",
+    });
+    const updatedPoster = await call("update_memo", { memoId: poster.id, title: "Poster Renamed" });
+    expect(updatedPoster.memo).toMatchObject({ title: "Poster Renamed", contentJson: expect.any(Object) });
+  });
+
+  test("Cloudflare recovers a wakeup interrupted after the job was committed", async () => {
+    const { sqlite, auth, context } = createFixture(["write:memos", "write:resources"]);
+    sqlite.query("INSERT INTO notebooks(id, workspace_id, name) VALUES ('nb_p', 'ws_mcp', 'Posters')").run();
+    const { memo } = await callMcpTool(context, auth, "create_poster_memo", { notebookId: "nb_p", title: "Poster", heading: "Title" });
+    const input = { workspace: auth.workspaceId, memoId: memo.id, revision: memo.revision };
+    const messages = [];
+    let failed = false;
+    let alarmArmed = false;
+    let savedWorkspace;
+    const state = {
+      blockConcurrencyWhile: async (callback) => callback(),
+      storage: {
+        transaction: async (callback) => callback({
+          getAlarm: async () => alarmArmed ? Date.now() : null,
+          put: async (_key, workspace) => { savedWorkspace = workspace; },
+          setAlarm: async () => {
+            expect(sqlite.query("SELECT id FROM poster_render_jobs").get()).toBeNull();
+            alarmArmed = true;
+          },
+        }),
+        get: async () => savedWorkspace,
+        deleteAlarm: async () => { alarmArmed = false; },
+      },
+      getWebSockets() {
+        if (!failed) {
+          failed = true;
+          throw new Error("Delivery interrupted");
+        }
+        return [{ readyState: WebSocket.OPEN, send: (message) => messages.push(message) }];
+      },
+    };
+    const events = new PosterRenderEvents(state, { DB: context.env.storage.db });
+    const report = spyOn(console, "error").mockImplementation(() => {});
+    try {
+      const response = await events.fetch(new Request("https://poster-render.internal/queue", {
+        method: "POST", body: JSON.stringify(input),
+      }));
+      expect(response.status).toBe(200);
+      expect((await response.json()).status).toBe("pending");
+      expect(report).toHaveBeenCalled();
+    } finally {
+      report.mockRestore();
+    }
+    expect(alarmArmed).toBe(true);
+    expect(messages).toEqual([]);
+    await events.alarm();
+    expect(messages).toEqual([POSTER_RENDER_AVAILABLE]);
+    expect((await claimPosterRender(context.env.storage.db, auth.workspaceId)).memo_id).toBe(memo.id);
+  });
+
   test("client render queue claims once, saves atomically, isolates workspaces and checks source revision", async () => {
     const { sqlite, auth, context } = createFixture(["read:memos", "write:memos", "write:resources"]);
     sqlite.query("INSERT INTO notebooks(id, workspace_id, name) VALUES ('nb_p', 'ws_mcp', 'Posters')").run();
@@ -419,6 +666,53 @@ describe("MCP template and AI instruction management", () => {
     expect(parseDiagramDocument(stored.content_markdown).nodes.map((node) => node.id)).toContain("redis");
   });
 
+  // API record writes used to trigger create rules before inputs and change rules once per field.
+  for (const version of [3, 4]) test(`MCP creates readable datetime tables and applies record rules atomically (v${version})`, async () => {
+    const { sqlite, auth, context } = createFixture();
+    sqlite.query("INSERT INTO notebooks (id, workspace_id, name) VALUES ('nb_rules', 'ws_mcp', 'Rules')").run();
+    const call = (tool, args) => callMcpTool(context, auth, tool, args);
+    const created = await call("create_table_memo", {
+      notebookId: "nb_rules", title: "Times", fields: [{ name: "Started", type: "datetime" }],
+    });
+    expect((await call("get_table_records", { memoId: created.memo.id })).fields[0].type).toBe("datetime");
+    const document = {
+      schemaVersion: version, views: [{ id: "grid", name: "Grid", match: "all", filters: [], sorts: [] }],
+      ...(version === 4 && { history: { events: [], deleted: [] } }),
+      fields: ["quantity", "total", "count"].map(id => ({ id, name: id, type: "number", ...(version === 4 && id !== "total" && { trackHistory: true }) })), records: [],
+      computed: { total: { op: "multiply", left: { field: "quantity" }, right: 2 } },
+      rules: [
+        { trigger: "create", condition: { op: "eq", left: { field: "total" }, right: 4 }, actions: [{ field: "count", value: 1 }] },
+        { trigger: { field: "quantity" }, condition: { op: "eq", left: { field: "total" }, right: 8 },
+          actions: [{ field: "count", value: { op: "add", left: { field: "count" }, right: 1 } }] },
+      ],
+    };
+    const { memo } = await call("create_memo", { notebookId: "nb_rules", title: "Rules", contentMarkdown: serializeTableDocument(document) });
+    const added = await call("add_table_record", { memoId: memo.id, expectedRevision: memo.revision, cells: { quantity: 2, count: 0 } });
+    expect(added.record.cells).toMatchObject({ quantity: 2, total: 4, count: 1 });
+    const updated = await call("update_table_record", { memoId: memo.id, recordId: added.recordId,
+      expectedRevision: added.revision, cells: { quantity: 4, count: 10 } });
+    expect(updated.record.cells).toMatchObject({ quantity: 4, total: 8, count: 11 });
+    await expect(call("update_table_record", { memoId: memo.id, recordId: added.recordId,
+      expectedRevision: updated.revision, cells: { quantity: 8, total: 1 } })).rejects.toMatchObject({ code: "invalid_params", status: 400 });
+    const read = await call("get_table_records", { memoId: memo.id });
+    expect(read.revision).toBe(updated.revision);
+    expect(read.records[0].cells).toMatchObject({ quantity: 4, total: 8, count: 11 });
+    if (version === 4) {
+      const stored = sqlite.query("SELECT content_markdown FROM memo_contents WHERE memo_id=?").get(memo.id);
+      const { events } = parseTableDocument(stored.content_markdown).history;
+      expect(events.filter(event => event.source === "automation")).toHaveLength(2);
+      expect(events.filter(event => event.source === "api")).toHaveLength(4);
+      expect(new Set(events.map(event => event.operationId)).size).toBe(2);
+    }
+    const invalid = { ...document, computed: { total: { op: "if", condition: true, yes: 1, no: "wrong" } } };
+    await expect(call("create_memo", { notebookId: "nb_rules", contentMarkdown: serializeTableDocument(invalid) }))
+      .rejects.toMatchObject({ code: "invalid_table_calculation", status: 400 });
+    const pageFormula = { ...document, fields: [...document.fields, { id: "name", name: "Name", type: "text", page: true }],
+      computed: { ...document.computed, name: "Computed title" } };
+    await expect(call("create_memo", { notebookId: "nb_rules", contentMarkdown: serializeTableDocument(pageFormula) }))
+      .rejects.toMatchObject({ code: "invalid_table_calculation", status: 400 });
+  });
+
   test("refuses to replace a structured table through update_memo", async () => {
     const { sqlite, auth, context } = createFixture();
     sqlite.query("INSERT INTO notebooks (id, workspace_id, name) VALUES (?, ?, ?)")
@@ -437,6 +731,35 @@ describe("MCP template and AI instruction management", () => {
     })).rejects.toMatchObject({ code: "table_update_required" });
     const stored = sqlite.query("SELECT content_markdown FROM memo_contents WHERE memo_id = ?").get(created.memo.id);
     expect(parseTableDocument(stored.content_markdown)?.records).toHaveLength(1);
+  });
+
+  test("MCP table reads and field previews do not select the editor projection", async () => {
+    const { sqlite, auth, context } = createFixture();
+    sqlite.query("INSERT INTO notebooks (id, workspace_id, name) VALUES ('nb_source', 'ws_mcp', 'Tables')").run();
+    const call = (tool, args) => callMcpTool(context, auth, tool, args);
+    const { memo } = await call("create_memo", {
+      notebookId: "nb_source", title: "Table",
+      contentMarkdown: serializeTableDocument(createDefaultTableDocument()),
+    });
+    const adapter = context.env.storage.db;
+    const reads = [];
+    const prepare = adapter.prepare.bind(adapter);
+    adapter.prepare = (sql) => {
+      if (/^SELECT[\s\S]*FROM memos m[\s\S]*JOIN memo_contents/i.test(sql.trim())) reads.push(sql);
+      return prepare(sql);
+    };
+    const page = await call("get_table_records", { memoId: memo.id, limit: 1 });
+    expect(page.records.map((row) => row.id)).toEqual(["rec_sample"]);
+    const preview = await call("update_table_schema", {
+      memoId: memo.id, expectedRevision: page.revision, dryRun: true,
+      operations: [{ op: "update_field", fieldId: "fld_name", changes: { name: "Task" } }],
+    });
+    expect(preview.dryRun).toBe(true);
+    expect(reads).toHaveLength(2);
+    for (const query of reads) {
+      expect(query).not.toContain("content_json");
+      expect(query).not.toContain("content_text");
+    }
   });
 
   test("reads and mutates records in one structured table without replacing other records", async () => {
@@ -540,6 +863,50 @@ describe("MCP template and AI instruction management", () => {
       memoId: table.memo.id, recordId: added.recordId, expectedRevision: added.revision,
     });
     expect(sqlite.query("SELECT is_deleted FROM resources WHERE id = 'res_owned'").get().is_deleted).toBe(1);
+  });
+
+  test("MCP previews, persists and resets grid operations without rewriting source values", async () => {
+    const { sqlite, auth, context } = createFixture();
+    sqlite.query("INSERT INTO notebooks (id, workspace_id, name) VALUES (?, ?, ?)").run("nb_grid", "ws_mcp", "Grid");
+    const created = await callMcpTool(context, auth, "create_table_memo", {
+      notebookId: "nb_grid", title: "Grid", fields: [{ name: "Task", type: "text" }, { name: "Owner", type: "text" }],
+    });
+    const memoId = created.memo.id;
+    const [task, owner] = created.fields.map(field => field.id);
+    const read = () => callMcpTool(context, auth, "get_table_records", { memoId });
+    const added = await callMcpTool(context, auth, "add_table_record", {
+      memoId, expectedRevision: created.revision, cells: { [task]: "Long enough to measure" },
+    });
+    const viewId = (await read()).views[0].id;
+    const operations = [
+      { op: "duplicate_field", fieldId: task, name: "Copy" },
+      { op: "insert_field", field: { name: "Notes", type: "text" }, targetFieldId: task, position: "left" },
+      { op: "move_field", fieldId: owner, targetFieldId: task, position: "left" },
+      { op: "update_view_layout", viewId, fieldId: owner, width: 300, hidden: true, freezeThrough: task,
+        rowHeight: "auto", sorts: [{ fieldId: task, direction: "desc" }], filters: [{ fieldId: task, operator: "notEmpty" }] },
+      { op: "auto_fit_column", fieldId: task },
+    ];
+    const request = { memoId, expectedRevision: added.revision, operations };
+    const preview = await callMcpTool(context, auth, "update_table_schema", { ...request, dryRun: true });
+    expect(preview.views[0].rowHeight).toBe("auto");
+    expect((await read()).fields).toHaveLength(2);
+    const saved = await callMcpTool(context, auth, "update_table_schema", request);
+    const result = await read();
+    expect(result.views).toEqual(saved.views);
+    const [, , copy, notes] = result.fields;
+    expect(result.records[0].cells[copy.id]).toBe("Long enough to measure");
+    expect(result.views[0].columns).toEqual([{ fieldId: notes.id }, { fieldId: owner, hidden: true, width: 300 },
+      { fieldId: task, width: expect.any(Number), freezeEnd: true }, { fieldId: copy.id }]);
+    expect(result.views[0].filters).toEqual(operations[3].filters);
+    expect(result.views[0].sorts).toEqual(operations[3].sorts);
+    await expect(callMcpTool(context, auth, "update_table_schema", request)).rejects.toMatchObject({ code: "revision_conflict" });
+    const reset = { op: "update_view_layout", fieldId: owner, width: null, hidden: false, freezeThrough: null, sorts: [], filters: [] };
+    await callMcpTool(context, auth, "update_table_schema", { memoId, expectedRevision: saved.revision, operations: [reset] });
+    const after = await read();
+    expect(after.views[0].columns[1]).toEqual({ fieldId: owner });
+    expect(after.views[0].columns[2].freezeEnd).toBeUndefined();
+    expect(after.views[0]).toMatchObject({ rowHeight: "auto", filters: [], sorts: [] });
+    sqlite.close();
   });
 
   test("creates a table from a field plan and edits its schema while preserving records", async () => {
@@ -819,5 +1186,274 @@ describe("MCP template and AI instruction management", () => {
       name: "Denied",
       instruction: "No",
     })).rejects.toMatchObject({ code: "forbidden" });
+  });
+
+  test("MCP supports full table parity: formulas, general rules, activity history, views, page field, and batch records", async () => {
+    const { sqlite, auth, context } = createFixture();
+    sqlite.query("INSERT INTO notebooks (id, workspace_id, name) VALUES ('nb_parity', 'ws_mcp', 'Parity')").run();
+    const call = (tool, args) => callMcpTool(context, auth, tool, args);
+
+    // 1. Create v4 table with tracked fields
+    const created = await call("create_table_memo", {
+      notebookId: "nb_parity",
+      title: "Parity Table",
+      fields: [
+        { name: "Task", type: "text", trackHistory: true },
+        { name: "Qty", type: "number", trackHistory: true },
+        { name: "Status", type: "select", options: ["Open", "Done"], trackHistory: true },
+        { name: "Bonus", type: "number" },
+        { name: "Note", type: "text" },
+        { name: "Files", type: "attachment" },
+      ],
+    });
+    expect(created.schemaVersion).toBe(4);
+    const memoId = created.memo.id;
+    let rev = created.revision;
+    const idOf = Object.fromEntries(created.fields.map((f) => [f.name, f.id]));
+
+    // 2. Add formula column, general automation rule, page field, and named view
+    const setup = await call("update_table_schema", {
+      memoId,
+      expectedRevision: rev,
+      operations: [
+        { op: "set_formula", name: "Double", formula: `FIELD("${idOf.Qty}") * 2` },
+        { op: "set_formula", name: "Changes", formula: `CHANGE_COUNT("${idOf.Status}")` },
+        {
+          op: "add_rule",
+          rule: {
+            trigger: { fieldId: idOf.Status },
+            condition: `FIELD("${idOf.Status}") === "Done"`,
+            actions: [{ fieldId: idOf.Bonus, formula: `FIELD("${idOf.Qty}") + 5` }],
+          },
+        },
+        { op: "set_page_field", fieldId: idOf.Task },
+        {
+          op: "upsert_view",
+          view: {
+            name: "Done Board",
+            match: "all",
+            filters: [{ fieldId: idOf.Status, operator: "eq", value: "Done" }],
+            sorts: [{ fieldId: idOf.Qty, direction: "desc" }],
+            layout: { type: "board", fieldId: idOf.Status },
+          },
+        },
+      ],
+    });
+    rev = setup.revision;
+    expect(setup.fields.find((f) => f.name === "Double")).toMatchObject({ type: "number", readOnly: true, formula: `MULTIPLY(FIELD("${idOf.Qty}"), 2)` });
+    expect(setup.rules).toHaveLength(1);
+    const boardView = setup.views.find((v) => v.name === "Done Board");
+    expect(boardView?.layout).toEqual({ type: "board", fieldId: idOf.Status });
+
+    // Row-note title field cannot become a formula
+    await expect(call("update_table_schema", {
+      memoId,
+      expectedRevision: rev,
+      operations: [{ op: "set_formula", fieldId: idOf.Task, formula: '"blocked"' }],
+    })).rejects.toMatchObject({ status: 400 });
+
+    // 3. Batch record operations (2 adds + 1 update in one atomic revision)
+    const batch = await call("batch_table_records", {
+      memoId,
+      expectedRevision: rev,
+      operations: [
+        { op: "add_record", recordId: "rec_a", cells: { [idOf.Task]: "A", [idOf.Qty]: 3, [idOf.Status]: "Open", [idOf.Note]: "legacy" } },
+        { op: "add_record", recordId: "rec_b", cells: { [idOf.Task]: "B", [idOf.Qty]: 10, [idOf.Status]: "Open" } },
+        { op: "update_record", recordId: "rec_b", cells: { [idOf.Status]: "Done" } },
+      ],
+    });
+    rev = batch.revision;
+    expect(batch.results).toHaveLength(3);
+    const doubleId = setup.fields.find((f) => f.name === "Double").id;
+    const changesId = setup.fields.find((f) => f.name === "Changes").id;
+    expect(batch.results[2].record.cells).toMatchObject({
+      [idOf.Status]: "Done",
+      [idOf.Bonus]: 15,
+      [doubleId]: 20,
+      [changesId]: 2,
+    });
+
+    // 4. Read via named view + inspect record activity history
+    const viewRead = await call("get_table_records", { memoId, viewId: boardView.id });
+    expect(viewRead.totalRecords).toBe(1);
+    expect(viewRead.records[0].id).toBe("rec_b");
+    expect(viewRead.rules).toHaveLength(1);
+    const historyRead = await call("get_table_records", { memoId, recordId: "rec_b", includeHistory: true, historyFieldId: idOf.Status });
+    expect(historyRead.history.events.length).toBeGreaterThanOrEqual(2);
+
+    // 5. Convert non-empty text column + empty attachment column to formula (dryRun + allowDataChanges)
+    const previewConvert = await call("update_table_schema", {
+      memoId,
+      expectedRevision: rev,
+      dryRun: true,
+      operations: [
+        { op: "set_formula", fieldId: idOf.Note, formula: `FIELD("${idOf.Qty}") + 1` },
+        { op: "set_formula", fieldId: idOf.Files, formula: `FIELD("${idOf.Qty}") * 3` },
+      ],
+    });
+    expect(previewConvert.changedCellCount).toBe(1);
+    await expect(call("update_table_schema", {
+      memoId,
+      expectedRevision: rev,
+      operations: [{ op: "set_formula", fieldId: idOf.Note, formula: `FIELD("${idOf.Qty}") + 1` }],
+    })).rejects.toMatchObject({ code: "table_data_changes_required" });
+
+    const converted = await call("update_table_schema", {
+      memoId,
+      expectedRevision: rev,
+      allowDataChanges: true,
+      operations: [
+        { op: "set_formula", fieldId: idOf.Note, formula: `FIELD("${idOf.Qty}") + 1` },
+        { op: "set_formula", fieldId: idOf.Files, formula: `FIELD("${idOf.Qty}") * 3` },
+      ],
+    });
+    rev = converted.revision;
+    expect(converted.fields.find((f) => f.id === idOf.Note)).toMatchObject({ type: "number", readOnly: true });
+    expect(converted.fields.find((f) => f.id === idOf.Files)).toMatchObject({ type: "number", readOnly: true });
+
+    // 6. Remove formula back to regular text, clear history with dryRun guard, update/remove rule & view
+    const clearPreview = await call("update_table_schema", {
+      memoId,
+      expectedRevision: rev,
+      dryRun: true,
+      operations: [{ op: "clear_history", recordId: "rec_b", fieldId: idOf.Status }],
+    });
+    expect(clearPreview.clearedHistoryCount).toBeGreaterThanOrEqual(2);
+    expect(clearPreview.affectedFormulaFields).toContain("Changes");
+
+    const cleaned = await call("update_table_schema", {
+      memoId,
+      expectedRevision: rev,
+      allowDataChanges: true,
+      operations: [
+        { op: "remove_formula", fieldId: idOf.Note, type: "text" },
+        { op: "clear_history", recordId: "rec_b", fieldId: idOf.Status },
+        { op: "remove_rule", ruleIndex: 0 },
+        { op: "remove_view", viewId: boardView.id },
+      ],
+    });
+    expect(cleaned.fields.find((f) => f.id === idOf.Note)).toMatchObject({ type: "text", trackHistory: true });
+    expect(cleaned.fields.find((f) => f.id === idOf.Note)).not.toHaveProperty("formula");
+    expect(cleaned.rules).toHaveLength(0);
+    expect(cleaned.views.some((v) => v.id === boardView.id)).toBe(false);
+    const afterRead = await call("get_table_records", { memoId, recordId: "rec_b", includeHistory: true, historyFieldId: idOf.Status });
+    expect(afterRead.history.events).toHaveLength(0);
+    expect(afterRead.records[0].cells[idOf.Note]).toBe("");
+    expect(afterRead.records[0].cells[changesId]).toBe(0);
+  });
+
+  test("open_table_row_memo opens or creates row memos idempotently and get_table_records reports rowMemoId", async () => {
+    const { sqlite, context, auth } = createFixture();
+    sqlite.query("INSERT INTO notebooks (id, workspace_id, name) VALUES ('nb_1', 'ws_mcp', 'Projects')").run();
+    sqlite.query("INSERT INTO api_tokens (id, workspace_id, name, token_hash, scopes_json) VALUES ('tok_mcp', 'ws_mcp', 'MCP', 'hash', '[\"read:memos\",\"write:memos\"]')").run();
+    const call = (tool, args, overrideAuth = auth) => callMcpTool(context, overrideAuth, tool, args);
+
+    const created = await call("create_table_memo", {
+      notebookId: "nb_1",
+      title: "Project Tracker",
+      fields: [
+        { name: "Task", type: "text" },
+        { name: "Owner", type: "text" },
+      ],
+    });
+    const memoId = created.memo.id;
+    const taskFieldId = created.fields[0].id;
+    const ownerFieldId = created.fields[1].id;
+
+    const added = await call("add_table_record", {
+      memoId,
+      expectedRevision: created.revision,
+      cells: { [taskFieldId]: "Ship row memo MCP", [ownerFieldId]: "Alice" },
+    });
+    const second = await call("add_table_record", {
+      memoId,
+      expectedRevision: added.revision,
+      cells: { [taskFieldId]: "Write docs", [ownerFieldId]: "Bob" },
+    });
+
+    // Rejects before a row-memo column is enabled.
+    await expect(call("open_table_row_memo", { memoId, recordId: added.recordId }))
+      .rejects.toMatchObject({ code: "row_page_not_enabled", status: 404 });
+
+    // Enable row-memo entry on Task column.
+    const enabled = await call("update_table_schema", {
+      memoId,
+      expectedRevision: second.revision,
+      operations: [{ op: "set_page_field", fieldId: taskFieldId }],
+    });
+    expect(enabled.fields.find((field) => field.id === taskFieldId)?.page).toBe(true);
+
+    // Before creating a row memo, records omit rowMemoId.
+    const beforeRead = await call("get_table_records", { memoId });
+    expect(beforeRead.records[0]).not.toHaveProperty("rowMemoId");
+    expect(beforeRead.records[1]).not.toHaveProperty("rowMemoId");
+
+    // Concurrent first open creates exactly one row memo and returns it idempotently.
+    const [firstOpen, secondOpen] = await Promise.all([
+      call("open_table_row_memo", { memoId, recordId: added.recordId }),
+      call("open_table_row_memo", { memoId, recordId: added.recordId }),
+    ]);
+    expect(firstOpen.memo.id).toBe(secondOpen.memo.id);
+    expect([firstOpen.created, secondOpen.created].filter(Boolean)).toHaveLength(1);
+    expect(firstOpen.memo.title).toBe("Ship row memo MCP");
+    expect(firstOpen.memo.rowPage).toEqual({ tableId: memoId, recordId: added.recordId });
+    expect(firstOpen.memo).not.toHaveProperty("contentJson");
+
+    // Reopening returns created=false and supports format="all".
+    const reopened = await call("open_table_row_memo", { memoId, recordId: added.recordId, format: "all" });
+    expect(reopened.created).toBe(false);
+    expect(reopened.memo.id).toBe(firstOpen.memo.id);
+    expect(reopened.memo.contentJson).toBeDefined();
+    expect(reopened.memo.contentText).toBe("");
+
+    // get_table_records reports rowMemoId only on rows with an active row memo.
+    const afterOpen = await call("get_table_records", { memoId });
+    expect(afterOpen.records.find((row) => row.id === added.recordId)?.rowMemoId).toBe(firstOpen.memo.id);
+    expect(afterOpen.records.find((row) => row.id === second.recordId)).not.toHaveProperty("rowMemoId");
+
+    // Editing the row memo updates its body and syncs the title back to the table.
+    const edited = await call("update_memo", {
+      memoId: firstOpen.memo.id,
+      expectedRevision: firstOpen.memo.revision,
+      title: "Ship row memo MCP v2",
+      contentMarkdown: "## Notes\n\nDetails here.",
+    });
+    expect(edited.memo.title).toBe("Ship row memo MCP v2");
+    const syncedTable = await call("get_table_records", { memoId, recordId: added.recordId });
+    expect(syncedTable.records[0].cells[taskFieldId]).toBe("Ship row memo MCP v2");
+    expect(syncedTable.records[0].rowMemoId).toBe(firstOpen.memo.id);
+
+    // Trashing the row memo hides rowMemoId in get_table_records and fails reopen with 409 row_page_trashed.
+    await call("trash_memos", { memoIds: [firstOpen.memo.id] });
+    const afterTrash = await call("get_table_records", { memoId, recordId: added.recordId });
+    expect(afterTrash.records[0]).not.toHaveProperty("rowMemoId");
+    await expect(call("open_table_row_memo", { memoId, recordId: added.recordId }))
+      .rejects.toMatchObject({ code: "row_page_trashed", status: 409 });
+
+    // Missing record, non-table memo, missing scope, and other workspace are rejected.
+    await expect(call("open_table_row_memo", { memoId, recordId: "rec_missing" }))
+      .rejects.toMatchObject({ code: "not_found", status: 404 });
+    const plain = await call("create_memo", { notebookId: "nb_1", title: "Plain", contentMarkdown: "hi" });
+    await expect(call("open_table_row_memo", { memoId: plain.memo.id, recordId: added.recordId }))
+      .rejects.toMatchObject({ code: "not_table", status: 400 });
+    await expect(call("open_table_row_memo", { memoId, recordId: second.recordId }, { ...auth, scopes: ["read:memos"] }))
+      .rejects.toMatchObject({ code: "forbidden", status: 403 });
+    await expect(call("open_table_row_memo", { memoId, recordId: second.recordId }, { ...auth, workspaceId: "ws_other" }))
+      .rejects.toMatchObject({ code: "not_found", status: 404 });
+
+    // Also works when shared table storage is activated.
+    const migration = new SharedTableMigration(context.env.storage.db);
+    let state = await migration.start();
+    while (state.phase === "copying") state = await migration.advance();
+    await migration.activate();
+    const sharedOpened = await call("open_table_row_memo", { memoId, recordId: second.recordId });
+    expect(sharedOpened.created).toBe(true);
+    expect(sharedOpened.memo.title).toBe("Write docs");
+    expect(sharedOpened.memo.rowPage).toEqual({ tableId: memoId, recordId: second.recordId });
+    const sharedTableRead = await call("get_table_records", { memoId, recordId: second.recordId });
+    expect(sharedTableRead.records[0].rowMemoId).toBe(sharedOpened.memo.id);
+    const sharedReopened = await call("open_table_row_memo", { memoId, recordId: second.recordId });
+    expect(sharedReopened.created).toBe(false);
+    expect(sharedReopened.memo.id).toBe(sharedOpened.memo.id);
   });
 });

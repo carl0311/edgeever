@@ -2,9 +2,48 @@ import { CATALOG_FONT_STACKS, type RemoteNoteImageFont } from "./font-catalog";
 export { prepareNoteImageContent } from "./note-image-content";
 
 export type NoteImageFormat = "jpeg" | "png";
-export const NOTE_IMAGE_THEME_OPTIONS = ["glass", "quote", "book", "memo", "bento", "black-sun", "frame", "handwritten", "code"] as const;
-export type NoteImageActiveTheme = (typeof NOTE_IMAGE_THEME_OPTIONS)[number];
-type LegacyNoteImageTheme = "gradient" | "paper" | "press" | "highlight" | "slate" | "aurora" | "sunset" | "midnight" | "editorial" | "terminal" | "film" | "mint" | "lavender";
+export type NoteImageTemplateTier = "free" | "pro";
+export type NoteImageTemplateDefinition<Id extends string = NoteImageActiveTheme> = {
+  readonly id: Id;
+  readonly tier: NoteImageTemplateTier;
+};
+
+/** Ordered catalog of selectable templates; future Pro-exclusive templates register here with `tier: "pro"`. */
+export const NOTE_IMAGE_TEMPLATES = [
+  { id: "glass", tier: "free" },
+  { id: "quote", tier: "free" },
+  { id: "book", tier: "free" },
+  { id: "memo", tier: "free" },
+  { id: "black-sun", tier: "free" },
+  { id: "code", tier: "free" },
+] as const satisfies readonly NoteImageTemplateDefinition<string>[];
+
+export type NoteImageActiveTheme = (typeof NOTE_IMAGE_TEMPLATES)[number]["id"];
+export const DEFAULT_NOTE_IMAGE_THEME: NoteImageActiveTheme = "glass";
+export const NOTE_IMAGE_THEME_OPTIONS = NOTE_IMAGE_TEMPLATES.map(
+  (template) => template.id,
+) as readonly NoteImageActiveTheme[];
+export const NOTE_IMAGE_TEMPLATE_TIERS = Object.fromEntries(
+  NOTE_IMAGE_TEMPLATES.map((template) => [template.id, template.tier]),
+) as Record<NoteImageActiveTheme, NoteImageTemplateTier>;
+
+type LegacyNoteImageTheme =
+  | "bento"
+  | "frame"
+  | "handwritten"
+  | "gradient"
+  | "paper"
+  | "press"
+  | "highlight"
+  | "slate"
+  | "aurora"
+  | "sunset"
+  | "midnight"
+  | "editorial"
+  | "terminal"
+  | "film"
+  | "mint"
+  | "lavender";
 export type NoteImageTheme = NoteImageActiveTheme | LegacyNoteImageTheme;
 export type NoteImageBackground = NoteImageTheme | "warm" | "notepad" | "xuan" | "polaroid";
 export type NoteImageFontStyle = "auto" | "sans" | "serif" | "mono" | "kai" | RemoteNoteImageFont;
@@ -35,19 +74,82 @@ export const planNativeNoteImageRender = (width: number, height: number) => {
 };
 
 const LEGACY_THEMES: Record<Exclude<NoteImageBackground, NoteImageActiveTheme>, NoteImageActiveTheme> = {
-  paper: "handwritten", press: "book", highlight: "memo", slate: "frame", aurora: "glass", gradient: "glass",
-  sunset: "glass", midnight: "black-sun", editorial: "frame", terminal: "code", film: "book",
-  mint: "quote", lavender: "glass", warm: "glass", notepad: "memo", xuan: "handwritten", polaroid: "frame",
+  bento: "glass",
+  frame: "memo",
+  handwritten: "book",
+  paper: "book",
+  press: "book",
+  highlight: "memo",
+  slate: "memo",
+  aurora: "glass",
+  gradient: "glass",
+  sunset: "glass",
+  midnight: "black-sun",
+  editorial: "book",
+  terminal: "code",
+  film: "book",
+  mint: "quote",
+  lavender: "glass",
+  warm: "glass",
+  notepad: "memo",
+  xuan: "book",
+  polaroid: "memo",
 };
 
-export const resolveTheme = (background?: NoteImageBackground, theme?: NoteImageTheme): NoteImageActiveTheme => {
+const isActiveTheme = (candidate: string): candidate is NoteImageActiveTheme =>
+  (NOTE_IMAGE_THEME_OPTIONS as readonly string[]).includes(candidate);
+
+export const filterNoteImageTemplates = <T extends NoteImageTemplateDefinition<string>>(
+  templates: readonly T[],
+  options: { includePro?: boolean } = {},
+): readonly T[] => (
+  options.includePro ? templates : templates.filter((template) => template.tier === "free")
+);
+
+export const getNoteImageTemplates = (
+  options: { includePro?: boolean } = {},
+): readonly NoteImageTemplateDefinition[] => filterNoteImageTemplates(NOTE_IMAGE_TEMPLATES, options);
+
+export const getNoteImageThemeOptions = (
+  options: { includePro?: boolean } = {},
+): readonly NoteImageActiveTheme[] => getNoteImageTemplates(options).map((template) => template.id);
+
+export const resolveStoredTheme = (
+  candidate: unknown,
+  options: { allowPro?: boolean } = {},
+): NoteImageActiveTheme | undefined => {
+  if (typeof candidate !== "string") return undefined;
+  let resolved: NoteImageActiveTheme | undefined;
+  if (isActiveTheme(candidate)) {
+    resolved = candidate;
+  } else if (Object.hasOwn(LEGACY_THEMES, candidate)) {
+    resolved = LEGACY_THEMES[candidate as keyof typeof LEGACY_THEMES];
+  }
+  if (!resolved) return undefined;
+  if (options.allowPro === false && NOTE_IMAGE_TEMPLATE_TIERS[resolved] === "pro") {
+    return DEFAULT_NOTE_IMAGE_THEME;
+  }
+  return resolved;
+};
+
+export const resolveTheme = (
+  background?: NoteImageBackground,
+  theme?: NoteImageTheme,
+  options: { allowPro?: boolean } = {},
+): NoteImageActiveTheme => {
   for (const candidate of [theme, background]) {
     if (!candidate) continue;
-    if ((NOTE_IMAGE_THEME_OPTIONS as readonly string[]).includes(candidate)) return candidate as NoteImageActiveTheme;
-    if (Object.hasOwn(LEGACY_THEMES, candidate)) return LEGACY_THEMES[candidate as keyof typeof LEGACY_THEMES];
+    const resolved = resolveStoredTheme(candidate, options);
+    if (resolved) return resolved;
   }
-  return "glass";
+  return DEFAULT_NOTE_IMAGE_THEME;
 };
+
+export const getNoteImageTemplateTier = (theme: NoteImageTheme): NoteImageTemplateTier =>
+  NOTE_IMAGE_TEMPLATE_TIERS[resolveTheme(undefined, theme)];
+
+export const isProNoteImageTheme = (theme: NoteImageTheme): boolean =>
+  getNoteImageTemplateTier(theme) === "pro";
 
 export type ThemeStyleConfig = {
   canvasBg: string; cardBg: string; cardBorder: string; cardShadow: string;
@@ -77,10 +179,7 @@ const ACTIVE_THEMES: Record<NoteImageActiveTheme, ThemeStyleConfig> = {
   quote: palette({ canvasBg: "#ffffff", cardBg: "transparent", textColor: "#0a7c07", metaColor: "#497447", accentColor: "#0a7c07" }),
   book: palette({ canvasBg: "#f8f3e8", cardBg: "transparent", textColor: "#302b24", metaColor: "#786c5c", accentColor: "#66513a" }),
   memo: palette({ canvasBg: "#ffffff", cardBg: "#ffffff", textColor: "#353535", metaColor: "#737377", accentColor: "#e5ae00" }),
-  bento: palette({ canvasBg: "linear-gradient(45deg, #5797f9, #6cd5c4)", cardBg: "#f5f4f7", textColor: "#000000", headingColor: "#5797f9", cardShadow: "0 6px 18px rgba(0,0,0,0.15), 0 21px 68px rgba(0,0,0,0.1)" }),
   "black-sun": palette({ canvasBg: "#101010", cardBg: "#020410", textColor: "#ffffff", metaColor: "#9392a4", cardBorder: "1px solid #777681", cardShadow: "0 0 22px rgba(216,213,255,0.65)", isDark: true }),
-  frame: palette({ canvasBg: "#ffffff", cardBg: "#ffffff", textColor: "#000000", cardBorder: "2px solid #000000", cardShadow: "7px 7px 0 #000000" }),
-  handwritten: palette({ canvasBg: "#e3dfd4", cardBg: "transparent", textColor: "#000000", metaColor: "#000000", accentColor: "#000000" }),
   code: palette({ canvasBg: "linear-gradient(45deg, #5797f9, #6cd5c4)", cardBg: "#151718", textColor: "#d4d4d4", headingColor: "#f1f1f1", metaColor: "#949898", codeBg: "#151718", isDark: true }),
 };
 
@@ -91,7 +190,7 @@ export const NOTE_IMAGE_THEMES: Record<NoteImageTheme, ThemeStyleConfig> = {
 
 const CANVAS_COLORS: Record<NoteImageActiveTheme, string> = {
   glass: "#5797f9", quote: "#ffffff", book: "#f8f3e8", memo: "#ffffff",
-  bento: "#5797f9", "black-sun": "#101010", frame: "#ffffff", handwritten: "#e3dfd4", code: "#5797f9",
+  "black-sun": "#101010", code: "#5797f9",
 };
 export const NOTE_IMAGE_BACKGROUND_COLORS = {
   ...CANVAS_COLORS,
@@ -128,10 +227,7 @@ export const NOTE_IMAGE_TEMPLATE_TYPOGRAPHY = {
   quote: { body: ["mincho"], heading: ["mincho"], headingWeight: 700 },
   book: { body: ["song"], heading: ["song"], headingWeight: 700 },
   memo: { body: ["misans"], heading: ["misans"], headingWeight: 700 },
-  bento: { body: ["misans"], heading: ["song"], headingWeight: 600 },
   "black-sun": { body: ["geist", "misans"], heading: ["geist", "misans"], headingWeight: 700 },
-  frame: { body: ["song"], heading: ["song"], headingWeight: 600 },
-  handwritten: { body: ["longcang"], heading: ["longcang"], headingWeight: 400 },
   code: { body: ["geist"], heading: ["geist"], headingWeight: 700 },
 } as const satisfies Record<NoteImageActiveTheme, TemplateTypography>;
 
@@ -146,7 +242,7 @@ export const resolveNoteImageTypography = (theme: NoteImageTheme, fontStyle: Not
   return {
     bodyFamily: fontStyle === "auto" ? templateFontStack(preset.body) : NOTE_IMAGE_FONT_FAMILIES[fontStyle],
     headingFamily: fontStyle === "auto" ? templateFontStack(preset.heading) : NOTE_IMAGE_FONT_FAMILIES[fontStyle],
-    headingWeight: fontStyle === "auto" ? preset.headingWeight : active === "handwritten" ? 400 : 700,
+    headingWeight: fontStyle === "auto" ? preset.headingWeight : 700,
     lineHeightAdjustment: 0,
   };
 };
@@ -220,10 +316,16 @@ export const buildNoteImageCardMarkup = ({
     ? `<div class="edgeever-terminal-header">${dots}<span class="edgeever-terminal-name">note.md</span></div>`
     : active === "memo"
     ? `<div class="edgeever-memo-toolbar" aria-hidden="true"><svg viewBox="0 0 24 24"><path d="m15 18-6-6 6-6"/></svg><span></span><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M7 12h.01M12 12h.01M17 12h.01"/></svg><svg viewBox="0 0 24 24"><path d="M12 16V2m-5 5 5-5 5 5M5 10v11h14V10"/></svg></div>`
-    : active === "frame" ? `<div class="edgeever-frame-toolbar">${dots}</div>` : "";
+    : "";
   const brandBadgeHtml = `<div class="edgeever-brand-badge">
         <svg class="edgeever-brand-logo" viewBox="0 0 1024 1024" width="20" height="20" xmlns="http://www.w3.org/2000/svg">
-          <rect x="100" y="100" width="824" height="824" rx="188" fill="#16a06e" />
+          <defs>
+            <linearGradient id="edgeever-note-tile" gradientUnits="userSpaceOnUse" x1="100" y1="100" x2="924" y2="924" color-interpolation="sRGB">
+              <stop offset="0%" stop-color="#36d98e" />
+              <stop offset="100%" stop-color="#12c578" />
+            </linearGradient>
+          </defs>
+          <rect x="100" y="100" width="824" height="824" rx="188" fill="url(#edgeever-note-tile)" />
           <g transform="translate(100 100) scale(0.74234234) translate(-72 -72)">
             <path fill="#07130b" fill-rule="evenodd" d="M253.5 707.5Q249 678 249.5 655Q250 632 253.5 611.5Q257 591 264.5 568.5Q272 546 281 530Q290 514 287 485Q284 456 283.5 417Q283 378 285 351.5Q287 325 292 299Q297 273 304.5 254.5Q312 236 318.5 227.5Q325 219 336 213Q347 207 358.5 207.5Q370 208 383 213.5Q396 219 407 226.5Q418 234 428 242.5Q438 251 455 268.5Q472 286 485.5 303.5Q499 321 510.5 339Q522 357 528 368.5Q534 380 534 385.5Q534 391 532.5 394.5Q531 398 527.5 401Q524 404 518 405Q512 406 507 404Q502 402 499.5 399.5Q497 397 491.5 386Q486 375 474 357Q462 339 450.5 324.5Q439 310 426 296.5Q413 283 400.5 272.5Q388 262 377 255.5Q366 249 361 248Q356 247 352.5 249.5Q349 252 344.5 261Q340 270 337 280Q334 290 329 325.5Q324 361 323.5 400Q323 439 327 479.5Q331 520 321 538Q311 556 306 568.5Q301 581 297 596Q293 611 291 624.5Q289 638 289 661Q289 684 292 702Q295 720 301 739.5Q307 759 315.5 776.5Q324 794 335 810Q346 826 358 838.5Q370 851 386.5 863.5Q403 876 419.5 884.5Q436 893 456 899.5Q476 906 501 909.5Q526 913 529.5 916Q533 919 534.5 922Q536 925 536 931.5Q536 938 532.5 943Q529 948 524 950Q519 952 505.5 951Q492 950 473 946Q454 942 426 931Q398 920 385.5 912.5Q373 905 359.5 894.5Q346 884 333.5 871.5Q321 859 313 849Q305 839 291 815Q277 791 267.5 764Q258 737 253.5 707.5ZM719 941.5Q716 936 717 929Q718 922 721 918.5Q724 915 727 913.5Q730 912 749 910Q768 908 785 903.5Q802 899 823 889.5Q844 880 860.5 868.5Q877 857 887.5 847Q898 837 911 820Q924 803 932 788.5Q940 774 947.5 753.5Q955 733 959.5 708Q964 683 964 660.5Q964 638 960.5 617.5Q957 597 952.5 582.5Q948 568 943.5 558Q939 548 931 535Q923 522 927 479Q931 436 930.5 400Q930 364 925.5 329Q921 294 917 280Q913 266 909 258.5Q905 251 902 249Q899 247 893 248.5Q887 250 867.5 264Q848 278 835.5 290.5Q823 303 810.5 318Q798 333 783.5 354Q769 375 762 387.5Q755 400 751 402.5Q747 405 742 405.5Q737 406 732 404Q727 402 723.5 397Q720 392 720.5 385Q721 378 736.5 353Q752 328 768 307.5Q784 287 803.5 267Q823 247 834 238Q845 229 858.5 221Q872 213 881 210Q890 207 899.5 207Q909 207 918.5 212Q928 217 935.5 226.5Q943 236 949.5 252Q956 268 960 286Q964 304 967.5 344.5Q971 385 970.5 418Q970 451 967 482.5Q964 514 972 528Q980 542 986 558Q992 574 996 591Q1000 608 1002 624.5Q1004 641 1003.5 667Q1003 693 998 719.5Q993 746 985 768Q977 790 964.5 812Q952 834 940 849Q928 864 915.5 876Q903 888 892.5 896Q882 904 858 917Q834 930 820 935Q806 940 789.5 944Q773 948 753 950Q733 952 727.5 949.5Q722 947 719 941.5ZM378.5 728Q373 718 373 714.5Q373 711 375.5 708Q378 705 387 699Q396 693 405 689Q414 685 426 682.5Q438 680 447.5 680Q457 680 467.5 682Q478 684 490 690Q502 696 512.5 706.5Q523 717 530.5 733Q538 749 539.5 762Q541 775 537 778Q533 781 515.5 784Q498 787 481 786.5Q464 786 451 783Q438 780 428.5 775.5Q419 771 412 766Q405 761 394.5 749.5Q384 738 378.5 728ZM713.5 778Q710 775 710.5 767Q711 759 714 749Q717 739 723.5 727.5Q730 716 740.5 706Q751 696 762 690.5Q773 685 785.5 682.5Q798 680 813 681Q828 682 843.5 688Q859 694 869.5 702.5Q880 711 880 714.5Q880 718 871.5 732Q863 746 853 755.5Q843 765 830.5 772Q818 779 804 782.5Q790 786 772.5 786.5Q755 787 736 784Q717 781 713.5 778ZM406 710Q395 716 398 722.5Q401 729 410 738.5Q419 748 427 753Q435 758 441 760Q447 762 444.5 749.5Q442 737 442.5 726.5Q443 716 445 707.5Q447 699 432 701.5Q417 704 406 710ZM819.5 701Q806 699 808 708.5Q810 718 810 730.5Q810 743 808 750.5Q806 758 806 760Q806 762 807 762Q808 762 815 759Q822 756 830.5 750Q839 744 846 736Q853 728 855.5 722Q858 716 845.5 709.5Q833 703 819.5 701ZM471 759.5Q469 763 469 765Q469 767 472 767.5Q475 768 488.5 768Q502 768 512 766Q522 764 519.5 754Q517 744 511 734Q505 724 498.5 718Q492 712 484.5 708Q477 704 475.5 704Q474 704 475 723Q476 742 474.5 749Q473 756 471 759.5ZM733 750.5Q730 759 730 761.5Q730 764 737 765.5Q744 767 763.5 767Q783 767 779.5 752Q776 737 776 730.5Q776 724 778 714Q780 704 770.5 708Q761 712 753 719.5Q745 727 740.5 734.5Q736 742 733 750.5ZM592.5 848.5Q588 841 588 836.5Q588 832 590 829Q592 826 599.5 822.5Q607 819 613.5 818Q620 817 626.5 817Q633 817 642.5 819Q652 821 655 822.5Q658 824 661.5 828.5Q665 833 664.5 838Q664 843 659.5 850Q655 857 645 867Q635 877 631.5 878.5Q628 880 625 879.5Q622 879 617.5 876Q613 873 605 864.5Q597 856 592.5 848.5Z" />
           </g>
@@ -261,17 +363,17 @@ export const generateCardCss = ({ theme = "glass", fontStyle = "auto", fontSize 
   const typography = resolveNoteImageTypography(active, fontStyle);
   const size = NOTE_IMAGE_FONT_SIZES[fontSize] || NOTE_IMAGE_FONT_SIZES.lg;
   const width = NOTE_IMAGE_CARD_WIDTH_PIXELS[cardWidth] || 800;
-  const scale = width / (["handwritten", "quote"].includes(active) ? 400 : 440);
+  const scale = width / (active === "quote" ? 400 : 440);
   const px = (n: number) => `${Number((n * scale).toFixed(3))}px`;
   const scaledCss = (value: string) => value.replace(/([\d.]+)px/g, (_, n: string) => px(Number(n)));
   const textScale = parseFloat(size.base) / 17.6;
   const bodySize = active === "book" ? 20 : active === "code" ? 15 : active === "quote" ? 14.4 : 17.6;
   // Keep the note title above every heading in its body, across font-size choices.
   const titleSize = active === "quote" ? 28.8 : active === "memo" ? 32 : bodySize * 1.6;
-  const inset = ["book", "quote", "memo", "handwritten"].includes(active) ? 0 : 30;
-  const padding = active === "handwritten" ? "50px" : active === "bento" ? "14px" : active === "frame" ? "16px" : active === "code" ? "16px" : active === "memo" ? "0px 32px 32px" : active === "book" || active === "quote" ? "30px" : "32px 28px";
+  const inset = ["book", "quote", "memo"].includes(active) ? 0 : 30;
+  const padding = active === "code" ? "16px" : active === "memo" ? "0px 32px 32px" : active === "book" || active === "quote" ? "30px" : "32px 28px";
   const scaledPadding = padding.replace(/([\d.]+)px/g, (_, n: string) => px(Number(n)));
-  const radius = ["book", "quote", "memo", "handwritten"].includes(active) ? 0 : active === "code" ? 5 : active === "frame" ? 12 : 15;
+  const radius = ["book", "quote", "memo"].includes(active) ? 0 : active === "code" ? 5 : 15;
   return `
 .edgeever-image-wrapper[data-theme="${active}"] {
   --ee-canvas-bg: ${cfg.canvasBg}; --ee-card-bg: ${cfg.cardBg}; --ee-card-border: ${scaledCss(cfg.cardBorder)};
@@ -378,7 +480,7 @@ export const generateCardCss = ({ theme = "glass", fontStyle = "auto", fontSize 
 .edgeever-card-body .edgeever-table-label { color: var(--ee-meta); font-weight: 600; }
 .edgeever-card-body .edgeever-table-value { min-width: 0; }
 .edgeever-card-body [data-edgeever-theme-block] { border-left: ${px(2)} solid var(--ee-accent); background: ${cfg.metaBg}; padding: 0.8em; margin: 1em 0; }
-.edgeever-card-body .edgeever-image-controls, .edgeever-card-body .edgeever-code-copy-button,
+.edgeever-card-body .edgeever-image-panel, .edgeever-card-body .edgeever-image-controls, .edgeever-card-body .edgeever-code-actions, .edgeever-card-body .edgeever-code-copy-button,
 .edgeever-card-body .edgeever-theme-block__toolbar, .edgeever-card-body .edgeever-mermaid-source { display: none !important; }
 .edgeever-card-footer { display: flex; flex-direction: column; gap: ${px(12)}; margin-top: ${px(24)}; color: var(--ee-meta); font-size: var(--ee-meta-size); }
 .edgeever-footer-author { display: flex; align-items: center; gap: ${px(8)}; min-width: 0; overflow-wrap: anywhere; }
@@ -426,41 +528,9 @@ ${active === "memo" ? `
 .edgeever-image-card { min-height: 0; }
 .edgeever-brand-badge { border: 0; justify-content: center; }
 ` : ""}
-${active === "bento" ? `
-.edgeever-card-header { display: grid; gap: ${px(8)}; margin-bottom: ${px(8)}; padding: ${px(16)} ${px(20)}; background: #ffffff; border-radius: ${px(12)}; }
-.edgeever-card-date, .edgeever-card-title { margin: 0; }
-.edgeever-card-body { padding: ${px(16)} ${px(20)}; background: #ffffff; border-radius: ${px(12)}; }
-.edgeever-card-footer { margin-top: ${px(8)}; padding: ${px(12)} ${px(20)}; background: #ffffff; border-radius: ${px(12)}; }
-.edgeever-brand-badge { border: 0; padding: 0; }
-` : ""}
 ${active === "black-sun" ? `
 .edgeever-image-card { padding: ${px(30)}; border: 0; background: #000410; box-shadow: 0 -${px(12)} ${px(34)} rgba(255,255,255,0.1), 0 -${px(10)} ${px(15)} rgba(255,255,255,0.4), 0 -${px(1)} ${px(3)} rgba(255,255,255,0.8), 0 -${px(10)} ${px(40)} rgba(92,84,175,0.5); }
 .edgeever-card-title { line-height: 1.4; text-shadow: 0 0 ${px(6)} rgba(175,160,255,0.6); }
-.edgeever-brand-badge { justify-content: center; border: 0; }
-` : ""}
-${active === "frame" ? `
-.edgeever-image-card { padding-top: 0; border-radius: ${px(10)}; }
-.edgeever-frame-toolbar { display: flex; align-items: center; justify-content: space-between; gap: ${px(12)}; padding: ${px(16)} ${px(8)}; margin-bottom: ${px(20)}; border-bottom: ${px(2)} solid #000000; }
-.edgeever-frame-toolbar .edgeever-window-dots { margin-left: auto; }
-.edgeever-frame-toolbar .edgeever-window-dots i { border: ${px(1.5)} solid #000000; width: ${px(12)}; height: ${px(12)}; background: transparent; }
-.edgeever-frame-toolbar .edgeever-window-dots i:nth-child(2) { background: #000000; }
-.edgeever-card-title { line-height: 1.625; }
-.edgeever-card-title, .edgeever-card-body { padding-left: ${px(8)}; padding-right: ${px(8)}; }
-.edgeever-card-date { padding-left: ${px(8)}; padding-right: ${px(8)}; }
-.edgeever-card-footer { border-top: 1px solid var(--ee-line); padding: ${px(12)} ${px(8)} 0; }
-.edgeever-brand-badge { border: 0; padding: 0; }
-` : ""}
-${active === "handwritten" ? `
-.edgeever-image-wrapper::before, .edgeever-image-wrapper::after { content: ""; position: absolute; inset: 0; pointer-events: none; }
-.edgeever-image-wrapper::before { background: var(--ee-paper) no-repeat center / cover; z-index: 2; }
-.edgeever-image-wrapper::after { background: var(--ee-paper-grain) repeat; filter: blur(${px(3)}); z-index: 3; }
-.edgeever-image-card { overflow: visible; }
-.edgeever-card-header, .edgeever-card-body, .edgeever-card-footer { position: relative; z-index: 4; }
-.edgeever-card-title { font-weight: 400; }
-.edgeever-card-date, .edgeever-card-footer { color: #746d60; line-height: 1.6; }
-.edgeever-card-header { display: flex; flex-direction: column; }
-.edgeever-card-meta, .edgeever-footer-author { justify-content: flex-end; }
-.edgeever-card-meta, .edgeever-brand-badge { color: inherit; }
 .edgeever-brand-badge { justify-content: center; border: 0; }
 ` : ""}
 ${active === "code" ? `

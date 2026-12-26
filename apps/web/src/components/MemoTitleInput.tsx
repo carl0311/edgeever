@@ -1,4 +1,4 @@
-import { useLayoutEffect, useRef, useState, type ComponentPropsWithoutRef } from "react";
+import { forwardRef, useImperativeHandle, useLayoutEffect, useRef, useState, type ComponentPropsWithoutRef } from "react";
 import { cn } from "@/lib/utils";
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/components/ui/tooltip";
 
@@ -11,7 +11,7 @@ type MemoTitleInputProps = {
   value: string;
 } & Omit<ComponentPropsWithoutRef<"input">, "onChange" | "value">;
 
-export const MemoTitleInput = ({
+export const MemoTitleInput = forwardRef<HTMLInputElement, MemoTitleInputProps>(({
   ariaLabel,
   className,
   onValueChange,
@@ -19,8 +19,9 @@ export const MemoTitleInput = ({
   readOnly = false,
   value,
   ...props
-}: MemoTitleInputProps) => {
+}, ref) => {
   const inputRef = useRef<HTMLInputElement>(null);
+  useImperativeHandle(ref, () => inputRef.current as HTMLInputElement);
   const [truncated, setTruncated] = useState(false);
   useLayoutEffect(() => {
     const input = inputRef.current;
@@ -48,7 +49,7 @@ export const MemoTitleInput = ({
             ref={inputRef}
             aria-label={ariaLabel ?? placeholder}
             className={cn(
-              "block w-full min-w-0 truncate rounded-md border-0 bg-transparent px-2 py-1 text-sm font-semibold leading-tight text-slate-900 outline-none transition placeholder:text-slate-300 hover:bg-slate-100/60 focus-visible:bg-muted focus-visible:shadow-[inset_3px_0_0_rgb(var(--slate-950-rgb))] read-only:text-slate-600 read-only:hover:bg-transparent read-only:focus-visible:bg-transparent read-only:focus-visible:shadow-none sm:text-base",
+              "block w-full min-w-0 truncate rounded-md border-0 bg-transparent px-2 py-1 text-sm font-semibold leading-tight text-slate-900 outline-none transition placeholder:text-slate-300 hover:bg-slate-100/60 focus-visible:bg-muted focus-visible:ring-1 focus-visible:ring-inset focus-visible:ring-slate-300 read-only:text-slate-600 read-only:hover:bg-transparent read-only:focus-visible:bg-transparent read-only:focus-visible:ring-0 sm:text-base",
               className
             )}
             maxLength={160}
@@ -66,4 +67,6 @@ export const MemoTitleInput = ({
       </Tooltip>
     </TooltipProvider>
   );
-};
+});
+
+MemoTitleInput.displayName = "MemoTitleInput";

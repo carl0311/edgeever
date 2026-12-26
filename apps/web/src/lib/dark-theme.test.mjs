@@ -1,9 +1,12 @@
 import { describe, expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
+import { readGlobalsCss } from "../styles/read-globals-css.mjs";
 import { contrastRatio } from "./color-contrast";
 import {
   DEFAULT_CUSTOM_DARK_COLORS,
   DEFAULT_CUSTOM_LIGHT_COLORS,
+  MERMAID_THEME_PREFERENCES,
+  normalizeMermaidThemePreference,
   resolveMermaidTheme,
 } from "../components/ThemeProvider";
 
@@ -38,7 +41,7 @@ describe("dark theme contracts", () => {
   });
 
   test("public shares and divided surfaces have explicit dark rules", () => {
-    const css = readFileSync(new URL("../styles/globals.css", import.meta.url), "utf8");
+    const css = readGlobalsCss();
     const memoCard = readFileSync(new URL("../components/MemoCard.tsx", import.meta.url), "utf8");
     expect(css).toContain(":root.dark .edgeever-public-share .ProseMirror");
     expect(css).toContain("color: hsl(var(--foreground));");
@@ -50,8 +53,12 @@ describe("dark theme contracts", () => {
   });
 
   test("components do not add a second dark: color path on top of theme tokens", () => {
-    const css = readFileSync(new URL("../styles/globals.css", import.meta.url), "utf8");
-    const notebookPane = readFileSync(new URL("../components/NotebookPane.tsx", import.meta.url), "utf8");
+    const css = readGlobalsCss();
+    const notebookPane = [
+      readFileSync(new URL("../components/NotebookPane.tsx", import.meta.url), "utf8"),
+      readFileSync(new URL("../components/notebook-pane/SidebarPrimitives.tsx", import.meta.url), "utf8"),
+      readFileSync(new URL("../components/notebook-pane/SyncStatusBar.tsx", import.meta.url), "utf8"),
+    ].join("\n");
     const companion = readFileSync(new URL("../components/CompanionActionCard.tsx", import.meta.url), "utf8");
     const badge = readFileSync(new URL("../components/ui/badge.tsx", import.meta.url), "utf8");
 
@@ -65,7 +72,7 @@ describe("dark theme contracts", () => {
   });
 
   test("workspace dark surfaces stay neutral and bundled editor themes blend into the canvas", () => {
-    const css = readFileSync(new URL("../styles/globals.css", import.meta.url), "utf8");
+    const css = readGlobalsCss();
 
     expect(css).toContain("--workspace-canvas: #121315;");
     expect(css).toContain("--workspace-sidebar: #17181a;");
@@ -81,7 +88,7 @@ describe("dark theme contracts", () => {
   });
 
   test("dark chrome uses workspace tokens instead of leftover blue-slate", () => {
-    const css = readFileSync(new URL("../styles/globals.css", import.meta.url), "utf8");
+    const css = readGlobalsCss();
 
     expect(css).toContain("--tooltip-bg: #303234;");
     expect(css).toContain("--scrollbar-thumb: rgb(145 145 145 / 0.38);");
@@ -111,11 +118,27 @@ describe("dark theme contracts", () => {
   test("automatic Mermaid themes follow the resolved appearance", () => {
     expect(resolveMermaidTheme("auto", "light")).toBe("zinc-light");
     expect(resolveMermaidTheme("auto", "dark")).toBe("zinc-dark");
-    expect(resolveMermaidTheme("dracula", "light")).toBe("dracula");
+    expect(resolveMermaidTheme("zinc-dark", "light")).toBe("zinc-dark");
+  });
+
+  test("maps retired Mermaid preferences to the original brightness", () => {
+    expect(MERMAID_THEME_PREFERENCES).toEqual(["auto", "zinc-light", "zinc-dark"]);
+    for (const name of ["tokyo-night-light", "catppuccin-latte", "nord-light", "github-light", "solarized-light"]) {
+      expect(normalizeMermaidThemePreference(name)).toBe("zinc-light");
+    }
+    for (const name of ["tokyo-night", "tokyo-night-storm", "catppuccin-mocha", "nord", "dracula", "github-dark", "solarized-dark", "one-dark"]) {
+      expect(normalizeMermaidThemePreference(name)).toBe("zinc-dark");
+    }
+    for (const name of [null, "auto", "unknown", "constructor"]) {
+      expect(normalizeMermaidThemePreference(name)).toBe("auto");
+    }
   });
 
   test("appearance changes stay out of the editor React render path", () => {
-    const editorPane = readFileSync(new URL("../components/EditorPane.tsx", import.meta.url), "utf8");
+    const editorPane = [
+      readFileSync(new URL("../components/EditorPane.tsx", import.meta.url), "utf8"),
+      readFileSync(new URL("../components/editor/EditorPaneCanvas.tsx", import.meta.url), "utf8"),
+    ].join("\n");
     const editorThemeCss = readFileSync(new URL("../styles/editor-themes/base.css", import.meta.url), "utf8");
 
     expect(editorPane).toContain('data-editor-theme="default"');
@@ -124,5 +147,16 @@ describe("dark theme contracts", () => {
     expect(editorPane).not.toContain("resolvedTheme");
     expect(editorThemeCss).toContain(':root.dark .edgeever-editor[data-editor-theme="custom"]:not([data-editor-theme="default"])');
     expect(editorThemeCss).toContain("--editor-theme-dark-bg");
+  });
+
+  test("standalone mobile editor overrides light body text and chrome in dark mode", () => {
+    const mobileCss = readFileSync(new URL("../styles/mobile-markdown-editor.css", import.meta.url), "utf8");
+
+    expect(mobileCss).toContain(":root.dark .edgeever-mobile-tiptap-content,\nhtml.dark .edgeever-mobile-tiptap-content {\n  color: #f8fafc;\n}");
+    expect(mobileCss).toContain(":root.dark .edgeever-mobile-tiptap-content hr {");
+    expect(mobileCss).toContain(":root.dark .mobile-editor-notebook-sheet-header h2 {");
+    expect(mobileCss).toContain(":root.dark .mobile-editor-notebook-option {");
+    expect(contrastRatio("#f8fafc", "#0f172a")).toBeGreaterThanOrEqual(4.5);
+    expect(contrastRatio("#e2e8f0", "#1e293b")).toBeGreaterThanOrEqual(4.5);
   });
 });

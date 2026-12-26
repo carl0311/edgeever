@@ -7,6 +7,7 @@ import type {
 import { companionFailureDiagnostics, parseCompanionMentionQuery, getMemoDisplayTitle } from "@edgeever/shared";
 import { Button } from "@/components/ui/button";
 import { api, ApiRequestError } from "@/lib/api";
+import { createClientUuid } from "@/lib/client-id";
 import { companionLocale } from "@/lib/companion-locale";
 import { CompanionActionCard } from "./CompanionActionCard";
 import { CompanionCreatedNoteLinks } from "./CompanionCreatedNoteLinks";
@@ -45,7 +46,7 @@ export function CompanionChat({
   const { t, i18n } = useTranslation();
   const [turns, setTurns] = useState<CompanionTurn[]>([]);
   const [actions, setActions] = useState<CompanionAction[]>([]);
-  const [threadId, setThreadId] = useState<string>(() => crypto.randomUUID());
+  const [threadId, setThreadId] = useState<string>(() => createClientUuid());
   const [message, setMessage] = useState("");
   const [mentions, setMentions] = useState<CompanionMention[]>([]);
   const [cursor, setCursor] = useState(0);
@@ -70,6 +71,7 @@ export function CompanionChat({
     if (code === "ai_provider_payment_required") return t("companion.providerPaymentRequired");
     if (code === "ai_provider_rate_limited") return t("companion.providerRateLimited");
     if (code === "ai_provider_request_rejected") return t("companion.providerRequestRejected");
+    if (code === "companion_response_too_long") return t("companion.responseTooLong");
     if (code === "companion_memory_conflict") return t("companion.conflict");
     if (code === "companion_history_full") return t("companion.historyFull");
     if (code === "companion_action_conflict") return t("companion.actions.conflict");
@@ -113,7 +115,7 @@ export function CompanionChat({
     let cancelled = false;
     const timer = window.setTimeout(() => {
       void Promise.all([
-        api.listMemos({ q: query, trash: false, sort: "updated-desc", limit: 8 }),
+        api.listMemos({ q: query, trash: false, sort: "updated-desc", limit: 8, includeTotal: false }),
         api.listNotebooks(),
         api.listTags(),
       ]).then(([memos, notebooks, tags]) => {
@@ -167,7 +169,7 @@ export function CompanionChat({
     pinToBottom.current = true;
     const pinned = mentions;
     void perform(async () => {
-      const id = crypto.randomUUID();
+      const id = createClientUuid();
       const controller = new AbortController();
       active.current = { id, controller };
       setMessage("");

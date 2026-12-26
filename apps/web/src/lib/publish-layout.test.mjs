@@ -167,12 +167,12 @@ describe("copy pipeline wiring", () => {
     expect(source).not.toContain("applyPublishLayout");
     expect(source).toContain("noteProseCodeFontSize");
     expect(source).toContain("NOTE_PROSE_HEADING_SCALE");
-    expect(source).toContain("NOTE_PROSE_PARAGRAPH_SPACING_PX");
+    expect(source).toContain('rhythm["--editor-paragraph-spacing"]');
     expect(source).toContain("[data-note-palette]");
     expect(source).toContain("preparePublishArticle");
     expect(source).not.toContain("editorThemeOverride");
     expect(source).toContain("ProseMirror-separator");
-    expect(source).toContain("findOriginalImage");
+    expect(source).toContain("loadPublishImage");
     expect(source).toContain("svgToWeChatImage");
     expect(source).toContain("rasterizePublishOrnamentsForWeChat");
     expect(source).toContain('fillStyle = "#ffffff"');
@@ -183,7 +183,10 @@ describe("copy pipeline wiring", () => {
   });
 
   test("keeps paper layout styles available without applying them in the editor", () => {
-    const editorPane = readFileSync(new URL("../components/EditorPane.tsx", import.meta.url), "utf8");
+    const editorPane = [
+      readFileSync(new URL("../components/EditorPane.tsx", import.meta.url), "utf8"),
+      readFileSync(new URL("../components/editor/EditorPaneCanvas.tsx", import.meta.url), "utf8"),
+    ].join("\n");
     const css = readFileSync(new URL("../styles/publish-layout.css", import.meta.url), "utf8");
     const vars = publishEditorCssVars("letter", "dawn");
 

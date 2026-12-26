@@ -1,194 +1,7 @@
-// src/index.ts
-var PLUGIN_API_VERSION = "2";
-var THEME_API_VERSION = "1";
-var PLUGIN_PERMISSIONS = [
-  "notes:read",
-  "notes:write",
-  "notes:delete",
-  "metadata:read",
-  "metadata:write",
-  "resources:read",
-  "resources:write",
-  "templates:read",
-  "templates:write",
-  "network",
-  "network:public",
-  "ai:generate",
-  "storage",
-  "secrets",
-  "schedules",
-  "editor:read",
-  "editor:write",
-  "ui:commands",
-  "ui:navigation",
-  "ui:notices",
-  "ui:panels",
-  "ui:embeds"
-];
-var PLUGIN_API_ERROR_CODES = ["NOTE_CONFLICT", "RESOURCE_CONFLICT", "INVALID_MARKDOWN_EDIT", "STRUCTURED_NOTE_REQUIRED", "INVALID_STRUCTURED_EDIT", "NOTE_TYPE_MISMATCH", "TABLE_DATA_CHANGES_REQUIRED", "HOST_UPGRADE_REQUIRED"];
-var THEME_TOKEN_NAMES = [
-  "color.background",
-  "color.surface",
-  "color.surfaceMuted",
-  "color.text",
-  "color.textMuted",
-  "color.border",
-  "color.accent",
-  "color.accentForeground",
-  "color.success",
-  "color.warning",
-  "color.danger",
-  "font.body",
-  "font.mono",
-  "font.size",
-  "lineHeight.body",
-  "radius.medium",
-  "density.scale",
-  "editor.contentWidth"
-];
-var MARKETPLACE_REGISTRY_VERSION = "1";
-var definePlugin = (plugin) => plugin;
-var defineTheme = (theme) => theme;
+// src/extension-common.ts
 var ID_PATTERN = /^[a-z0-9]+(?:[._-][a-z0-9]+)+$/;
 var VERSION_PATTERN = /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/;
 var isRecord = (value) => typeof value === "object" && value !== null && !Array.isArray(value);
-var PANEL_CHROME_ID = /^[a-zA-Z][a-zA-Z0-9_-]{0,63}$/;
-var PANEL_ACTION_VARIANTS = new Set(["default", "primary", "ghost"]);
-var clipChromeText = (value, fallback = "", max = 200) => {
-  if (typeof value !== "string")
-    return fallback;
-  const trimmed = value.trim();
-  return trimmed.length > max ? trimmed.slice(0, max) : trimmed;
-};
-var normalizePanelAction = (value) => {
-  if (!isRecord(value) || typeof value.id !== "string" || !PANEL_CHROME_ID.test(value.id))
-    return null;
-  const label = clipChromeText(value.label);
-  if (!label)
-    return null;
-  const variant = PANEL_ACTION_VARIANTS.has(value.variant) ? value.variant : undefined;
-  return { id: value.id, label, ...variant ? { variant } : {}, ...value.disabled === true ? { disabled: true } : {} };
-};
-var normalizePanelOptions = (value) => {
-  if (!Array.isArray(value))
-    return [];
-  const options = [];
-  for (const item of value.slice(0, 24)) {
-    if (!isRecord(item) || typeof item.value !== "string" || !item.value || item.value.length > 64)
-      continue;
-    const label = clipChromeText(item.label, item.value);
-    options.push({ value: item.value, label });
-  }
-  return options;
-};
-var normalizeToolbarItem = (value) => {
-  if (!isRecord(value) || typeof value.key !== "string" || !PANEL_CHROME_ID.test(value.key))
-    return null;
-  if (value.type === "search") {
-    return {
-      type: "search",
-      key: value.key,
-      ...typeof value.placeholder === "string" ? { placeholder: clipChromeText(value.placeholder, "", 80) } : {},
-      ...typeof value.value === "string" ? { value: value.value.slice(0, 200) } : {}
-    };
-  }
-  if (value.type === "tabs" || value.type === "select") {
-    const options = normalizePanelOptions(value.options);
-    if (!options.length)
-      return null;
-    const selected = typeof value.value === "string" && options.some((option) => option.value === value.value) ? value.value : options[0].value;
-    return {
-      type: value.type,
-      key: value.key,
-      value: selected,
-      options,
-      ...value.type === "select" && typeof value.label === "string" ? { label: clipChromeText(value.label, "", 40) } : {}
-    };
-  }
-  if (value.type === "button") {
-    const action = normalizePanelAction({ ...value, id: value.key });
-    if (!action)
-      return null;
-    return { type: "button", key: value.key, label: action.label, ...action.variant ? { variant: action.variant } : {}, ...action.disabled ? { disabled: true } : {} };
-  }
-  return null;
-};
-var normalizePluginPanelChrome = (value) => {
-  if (!isRecord(value))
-    return {};
-  const chrome = {};
-  if (isRecord(value.header)) {
-    const actions = Array.isArray(value.header.actions) ? value.header.actions.map(normalizePanelAction).filter((action) => Boolean(action)).slice(0, 8) : [];
-    chrome.header = {
-      ...typeof value.header.title === "string" ? { title: clipChromeText(value.header.title, "", 80) } : {},
-      ...value.header.description === null ? { description: null } : typeof value.header.description === "string" ? { description: clipChromeText(value.header.description, "", 200) } : {},
-      ...actions.length ? { actions } : {}
-    };
-  }
-  if (Array.isArray(value.toolbar)) {
-    chrome.toolbar = value.toolbar.map(normalizeToolbarItem).filter((item) => Boolean(item)).slice(0, 16);
-  }
-  if (value.empty === null)
-    chrome.empty = null;
-  else if (isRecord(value.empty)) {
-    const title = clipChromeText(value.empty.title, "", 80);
-    if (title) {
-      chrome.empty = {
-        title,
-        ...typeof value.empty.description === "string" ? { description: clipChromeText(value.empty.description) } : {},
-        ...normalizePanelAction(value.empty.action) ? { action: normalizePanelAction(value.empty.action) } : {}
-      };
-    }
-  }
-  if (typeof value.onAction === "function")
-    chrome.onAction = value.onAction;
-  if (typeof value.onChange === "function")
-    chrome.onChange = value.onChange;
-  return chrome;
-};
-var COLOR_THEME_TOKENS = new Set([
-  "color.background",
-  "color.surface",
-  "color.surfaceMuted",
-  "color.text",
-  "color.textMuted",
-  "color.border",
-  "color.accent",
-  "color.accentForeground",
-  "color.success",
-  "color.warning",
-  "color.danger"
-]);
-var FONT_THEME_TOKENS = new Set(["font.body", "font.mono"]);
-var LENGTH_THEME_TOKENS = new Set(["font.size", "radius.medium", "editor.contentWidth"]);
-var validateThemeToken = (key, value) => {
-  if (COLOR_THEME_TOKENS.has(key) && !/^#[0-9a-f]{6}(?:[0-9a-f]{2})?$/i.test(value)) {
-    throw new Error(`Theme color token ${key} must use #RRGGBB or #RRGGBBAA.`);
-  }
-  if (FONT_THEME_TOKENS.has(key) && (!/^[a-z0-9 ,_'"-]+$/i.test(value) || value.length > 200)) {
-    throw new Error(`Theme font token ${key} contains unsupported characters.`);
-  }
-  if (LENGTH_THEME_TOKENS.has(key) && !/^\d+(?:\.\d+)?(?:px|rem|em|%)$/.test(value)) {
-    throw new Error(`Theme length token ${key} must use px, rem, em, or %.`);
-  }
-  if (key === "lineHeight.body" && !/^\d+(?:\.\d+)?(?:px|rem|em|%)?$/.test(value)) {
-    throw new Error("Theme lineHeight.body must be a number or a supported CSS length.");
-  }
-  if (key === "density.scale" && !/^(?:0\.[5-9]\d?|1(?:\.\d{1,2})?)$/.test(value)) {
-    throw new Error("Theme density.scale must be between 0.5 and 1.99.");
-  }
-};
-var assertCommonManifest = (value) => {
-  if (typeof value.id !== "string" || !ID_PATTERN.test(value.id)) {
-    throw new Error("Extension id must be a reverse-domain style identifier using lowercase letters, numbers, dots, dashes, or underscores.");
-  }
-  if (typeof value.name !== "string" || !value.name.trim()) {
-    throw new Error("Extension name is required.");
-  }
-  if (typeof value.version !== "string" || !VERSION_PATTERN.test(value.version)) {
-    throw new Error("Extension version must use SemVer.");
-  }
-};
 var normalizeExtensionLocales = (value, label) => {
   if (value === undefined)
     return;
@@ -230,14 +43,210 @@ var normalizeExtensionLocales = (value, label) => {
   }
   return locales;
 };
-var normalizeThemeTokens = (value) => {
+
+// src/theme.ts
+var THEME_API_VERSION = "1";
+var THEME_TOKEN_NAMES = [
+  "color.background",
+  "color.surface",
+  "color.surfaceMuted",
+  "color.sidebar",
+  "color.sidebarText",
+  "color.sidebarTextMuted",
+  "color.activityBar",
+  "color.memoList",
+  "color.editorBackground",
+  "color.selection",
+  "color.hover",
+  "color.text",
+  "color.textMuted",
+  "color.border",
+  "color.accent",
+  "color.accentForeground",
+  "color.createMemoButton",
+  "color.createMemoButtonForeground",
+  "color.success",
+  "color.warning",
+  "color.danger",
+  "color.link",
+  "color.codeBlockBackground",
+  "color.codeBlockText",
+  "color.codeBlockBorder",
+  "color.inlineCodeBackground",
+  "color.inlineCodeText",
+  "color.blockquoteBackground",
+  "color.blockquoteText",
+  "font.body",
+  "font.mono",
+  "font.size",
+  "lineHeight.body",
+  "radius.medium",
+  "density.scale",
+  "editor.contentWidth",
+  "editor.codeBlockHighlight"
+];
+var defineTheme = (theme) => theme;
+var COLOR_THEME_TOKENS = new Set([
+  "color.background",
+  "color.surface",
+  "color.surfaceMuted",
+  "color.sidebar",
+  "color.sidebarText",
+  "color.sidebarTextMuted",
+  "color.activityBar",
+  "color.memoList",
+  "color.editorBackground",
+  "color.selection",
+  "color.hover",
+  "color.text",
+  "color.textMuted",
+  "color.border",
+  "color.accent",
+  "color.accentForeground",
+  "color.createMemoButton",
+  "color.createMemoButtonForeground",
+  "color.success",
+  "color.warning",
+  "color.danger",
+  "color.link",
+  "color.codeBlockBackground",
+  "color.codeBlockText",
+  "color.codeBlockBorder",
+  "color.inlineCodeBackground",
+  "color.inlineCodeText",
+  "color.blockquoteBackground",
+  "color.blockquoteText"
+]);
+var FONT_THEME_TOKENS = new Set(["font.body", "font.mono"]);
+var parseCssDimension = (value, allowedUnits) => {
+  const match = /^(\d+(?:\.\d+)?)([a-z%]*)$/i.exec(value);
+  if (!match)
+    return null;
+  const amount = Number(match[1]);
+  const unit = match[2].toLowerCase();
+  if (!Number.isFinite(amount) || !allowedUnits.includes(unit))
+    return null;
+  return { amount, unit };
+};
+var assertBoundedDimension = (key, value, boundsByUnit, formatMessage) => {
+  const parsed = parseCssDimension(value, Object.keys(boundsByUnit));
+  if (!parsed)
+    throw new Error(formatMessage);
+  const [min, max] = boundsByUnit[parsed.unit];
+  if (parsed.amount < min || parsed.amount > max) {
+    throw new Error(`Theme token ${key} must be between ${min}${parsed.unit} and ${max}${parsed.unit}.`);
+  }
+};
+var validateThemeToken = (key, value) => {
+  if (COLOR_THEME_TOKENS.has(key) && !/^#[0-9a-f]{6}(?:[0-9a-f]{2})?$/i.test(value)) {
+    throw new Error(`Theme color token ${key} must use #RRGGBB or #RRGGBBAA.`);
+  }
+  if (key === "editor.codeBlockHighlight" && value !== "light" && value !== "dark") {
+    throw new Error("Theme editor.codeBlockHighlight must be light or dark.");
+  }
+  if (FONT_THEME_TOKENS.has(key) && (!/^[\p{L}\p{N}\p{M} ,_'"-]+$/u.test(value) || value.length > 200)) {
+    throw new Error(`Theme font token ${key} contains unsupported characters.`);
+  }
+  if (key === "font.size") {
+    assertBoundedDimension(key, value, { px: [11, 24], rem: [0.75, 1.5], em: [0.75, 1.5], "%": [75, 150] }, "Theme length token font.size must use px, rem, em, or %.");
+  }
+  if (key === "radius.medium") {
+    assertBoundedDimension(key, value, { px: [0, 24], rem: [0, 1.5], em: [0, 1.5] }, "Theme length token radius.medium must use px, rem, or em.");
+  }
+  if (key === "editor.contentWidth") {
+    assertBoundedDimension(key, value, { px: [480, 1600], rem: [30, 100], em: [30, 100], "%": [50, 100] }, "Theme length token editor.contentWidth must use px, rem, em, or %.");
+  }
+  if (key === "lineHeight.body") {
+    assertBoundedDimension(key, value, { "": [1.1, 2.4], px: [14, 48], rem: [1.1, 2.4], em: [1.1, 2.4], "%": [110, 240] }, "Theme lineHeight.body must be a number or a supported CSS length.");
+  }
+  if (key === "density.scale") {
+    if (!/^\d+(?:\.\d{1,3})?$/.test(value)) {
+      throw new Error("Theme density.scale must be between 0.75 and 1.35.");
+    }
+    const scale = Number(value);
+    if (!Number.isFinite(scale) || scale < 0.75 || scale > 1.35) {
+      throw new Error("Theme density.scale must be between 0.75 and 1.35.");
+    }
+  }
+};
+var parseOpaqueHexChannels = (hex) => {
+  if (!/^#[0-9a-f]{6}(?:ff)?$/i.test(hex))
+    return null;
+  return [
+    Number.parseInt(hex.slice(1, 3), 16) / 255,
+    Number.parseInt(hex.slice(3, 5), 16) / 255,
+    Number.parseInt(hex.slice(5, 7), 16) / 255
+  ];
+};
+var hexContrastRatio = (foreground, background) => {
+  const fg = parseOpaqueHexChannels(foreground);
+  const bg = parseOpaqueHexChannels(background);
+  if (!fg || !bg)
+    return null;
+  const luminance = (channels) => channels.map((channel) => channel <= 0.04045 ? channel / 12.92 : ((channel + 0.055) / 1.055) ** 2.4).reduce((sum, channel, index) => sum + channel * [0.2126, 0.7152, 0.0722][index], 0);
+  const l1 = luminance(fg);
+  const l2 = luminance(bg);
+  return (Math.max(l1, l2) + 0.05) / (Math.min(l1, l2) + 0.05);
+};
+var resolveThemeTokens = (theme, appearance) => {
+  if (!theme.modes.includes(appearance))
+    return null;
+  const modeTokens = appearance === "dark" ? theme.dark : theme.light;
+  if (!modeTokens)
+    return null;
+  return {
+    ...theme.common,
+    ...modeTokens
+  };
+};
+var getThemeContrastWarnings = (tokens) => {
+  const editorBgToken = tokens["color.editorBackground"] ? "color.editorBackground" : tokens["color.surface"] ? "color.surface" : "color.background";
+  const sidebarBgToken = tokens["color.sidebar"] ? "color.sidebar" : tokens["color.surfaceMuted"] ? "color.surfaceMuted" : "color.background";
+  const checks = [
+    { pair: "text-on-background", foregroundToken: "color.text", backgroundToken: "color.background", minimum: 4.5 },
+    { pair: "text-on-surface", foregroundToken: "color.text", backgroundToken: "color.surface", minimum: 4.5 },
+    { pair: "textMuted-on-surface", foregroundToken: "color.textMuted", backgroundToken: "color.surface", minimum: 4.5 },
+    { pair: "sidebarText-on-sidebar", foregroundToken: "color.sidebarText", backgroundToken: sidebarBgToken, minimum: 4.5 },
+    { pair: "sidebarTextMuted-on-sidebar", foregroundToken: "color.sidebarTextMuted", backgroundToken: sidebarBgToken, minimum: 4.5 },
+    { pair: "sidebarText-on-activityBar", foregroundToken: "color.sidebarText", backgroundToken: "color.activityBar", minimum: 4.5 },
+    { pair: "accentForeground-on-accent", foregroundToken: "color.accentForeground", backgroundToken: "color.accent", minimum: 4.5 },
+    { pair: "createMemoButtonForeground-on-createMemoButton", foregroundToken: "color.createMemoButtonForeground", backgroundToken: "color.createMemoButton", minimum: 4.5 },
+    { pair: "codeBlockText-on-codeBlockBackground", foregroundToken: "color.codeBlockText", backgroundToken: "color.codeBlockBackground", minimum: 4.5 },
+    { pair: "inlineCodeText-on-inlineCodeBackground", foregroundToken: "color.inlineCodeText", backgroundToken: "color.inlineCodeBackground", minimum: 4.5 },
+    { pair: "blockquoteText-on-blockquoteBackground", foregroundToken: "color.blockquoteText", backgroundToken: "color.blockquoteBackground", minimum: 4.5 },
+    { pair: "link-on-editorBackground", foregroundToken: "color.link", backgroundToken: editorBgToken, minimum: 4.5 }
+  ];
+  const warnings = [];
+  for (const check of checks) {
+    const fg = tokens[check.foregroundToken];
+    const bg = tokens[check.backgroundToken];
+    if (!fg || !bg)
+      continue;
+    const ratio = hexContrastRatio(fg, bg);
+    if (ratio !== null && ratio < check.minimum) {
+      warnings.push({
+        pair: check.pair,
+        foregroundToken: check.foregroundToken,
+        backgroundToken: check.backgroundToken,
+        ratio: Math.round(ratio * 100) / 100,
+        minimum: check.minimum
+      });
+    }
+  }
+  return warnings;
+};
+var normalizeThemeTokens = (value, options) => {
   if (!isRecord(value))
     throw new Error("Theme tokens must be an object.");
   const allowed = new Set(THEME_TOKEN_NAMES);
   const tokens = {};
   for (const [key, tokenValue] of Object.entries(value)) {
-    if (!allowed.has(key))
-      throw new Error(`Unsupported theme token: ${key}`);
+    if (!allowed.has(key)) {
+      if (options?.strictThemeTokens)
+        throw new Error(`Unsupported theme token: ${key}`);
+      options?.onWarning?.(`Ignored unsupported theme token: ${key}`);
+      continue;
+    }
     if (typeof tokenValue !== "string" || !tokenValue.trim())
       throw new Error(`Theme token ${key} must be a non-empty string.`);
     const normalizedValue = tokenValue.trim();
@@ -246,7 +255,134 @@ var normalizeThemeTokens = (value) => {
   }
   return tokens;
 };
+
+// src/manifest.ts
+var PLUGIN_API_VERSION = "2";
+var PLUGIN_PERMISSIONS = [
+  "notes:read",
+  "notes:write",
+  "notes:delete",
+  "metadata:read",
+  "metadata:write",
+  "resources:read",
+  "resources:write",
+  "templates:read",
+  "templates:write",
+  "network",
+  "network:public",
+  "ai:generate",
+  "agent-sessions:read",
+  "storage",
+  "secrets",
+  "schedules",
+  "editor:read",
+  "editor:write",
+  "ui:commands",
+  "ui:navigation",
+  "ui:notices",
+  "ui:panels",
+  "ui:embeds"
+];
+var PLUGIN_SETTING_ICONS = [
+  "agent:claude-code",
+  "agent:codex",
+  "agent:antigravity",
+  "agent:openclaw",
+  "agent:opencode",
+  "agent:hermes-agent",
+  "agent:grok-build",
+  "agent:deepseek-harness",
+  "agent:pi-agent",
+  "agent:workbuddy",
+  "agent:codebuddy"
+];
+var assertCommonManifest = (value) => {
+  if (typeof value.id !== "string" || !ID_PATTERN.test(value.id)) {
+    throw new Error("Extension id must be a reverse-domain style identifier using lowercase letters, numbers, dots, dashes, or underscores.");
+  }
+  if (typeof value.name !== "string" || !value.name.trim()) {
+    throw new Error("Extension name is required.");
+  }
+  if (typeof value.version !== "string" || !VERSION_PATTERN.test(value.version)) {
+    throw new Error("Extension version must use SemVer.");
+  }
+};
 var SETTING_KEY_PATTERN = /^[a-z][a-z0-9._-]*$/;
+var SETTING_GROUP_ID_PATTERN = /^[a-z][a-z0-9_-]{0,63}$/;
+var SETTING_ICON_PATTERN = /^[a-z][a-z0-9:_-]{0,63}$/;
+var ALLOWED_SETTING_ICONS = new Set(PLUGIN_SETTING_ICONS);
+var normalizeSettingGroupLocales = (value, groupId) => {
+  if (value === undefined)
+    return;
+  if (!isRecord(value) || Object.keys(value).length > 50)
+    throw new Error(`Plugin setting group ${groupId} locales must be an object with at most 50 entries.`);
+  const locales = {};
+  for (const [rawLocale, copy] of Object.entries(value)) {
+    let locale;
+    try {
+      locale = Intl.getCanonicalLocales(rawLocale.trim().replaceAll("_", "-"))[0] ?? "";
+    } catch {
+      locale = "";
+    }
+    if (!locale || Object.keys(locales).some((existing) => existing.toLocaleLowerCase() === locale.toLocaleLowerCase())) {
+      throw new Error(`Plugin setting group ${groupId} has an invalid or duplicate locale: ${rawLocale}.`);
+    }
+    if (!isRecord(copy))
+      throw new Error(`Plugin setting group ${groupId} locale ${locale} must be an object.`);
+    const localized = {};
+    for (const property of ["label", "description"]) {
+      if (copy[property] === undefined)
+        continue;
+      const limit = property === "description" ? 1000 : 200;
+      if (typeof copy[property] !== "string" || !copy[property].trim() || copy[property].length > limit) {
+        throw new Error(`Plugin setting group ${groupId} locale ${locale} has an invalid ${property}.`);
+      }
+      localized[property] = copy[property].trim();
+    }
+    if (Object.keys(localized).length === 0)
+      throw new Error(`Plugin setting group ${groupId} locale ${locale} must include translated copy.`);
+    locales[locale] = localized;
+  }
+  return locales;
+};
+var normalizeSettingGroups = (value) => {
+  if (value === undefined)
+    return;
+  if (!Array.isArray(value) || value.length > 20) {
+    throw new Error("Plugin setting groups must be an array with at most 20 items.");
+  }
+  const ids = new Set;
+  const groups = value.map((group) => {
+    if (!isRecord(group) || typeof group.id !== "string" || !SETTING_GROUP_ID_PATTERN.test(group.id)) {
+      throw new Error("Plugin setting group ids must start with a lowercase letter and contain only lowercase letters, numbers, dashes, or underscores.");
+    }
+    if (ids.has(group.id))
+      throw new Error(`Duplicate plugin setting group id: ${group.id}`);
+    ids.add(group.id);
+    if (typeof group.label !== "string" || !group.label.trim() || group.label.length > 200) {
+      throw new Error(`Plugin setting group ${group.id} requires a label of at most 200 characters.`);
+    }
+    if (group.description !== undefined && (typeof group.description !== "string" || group.description.length > 1000)) {
+      throw new Error(`Plugin setting group ${group.id} description is too long.`);
+    }
+    const locales = normalizeSettingGroupLocales(group.locales, group.id);
+    return {
+      id: group.id,
+      label: group.label.trim(),
+      ...typeof group.description === "string" && group.description.trim() ? { description: group.description.trim() } : {},
+      ...locales ? { locales } : {}
+    };
+  });
+  return groups.length > 0 ? groups : undefined;
+};
+var normalizeSettingIcon = (value, key) => {
+  if (value === undefined)
+    return;
+  if (typeof value !== "string" || !SETTING_ICON_PATTERN.test(value)) {
+    throw new Error(`Plugin setting ${key} icon must be a valid icon token.`);
+  }
+  return ALLOWED_SETTING_ICONS.has(value) ? value : undefined;
+};
 var normalizeSettingLocales = (value, key, type, optionValues) => {
   if (value === undefined)
     return;
@@ -328,6 +464,8 @@ var normalizePluginSettings = (value) => {
     throw new Error("Plugin settings must contain a fields array.");
   if (value.fields.length > 50)
     throw new Error("Plugin settings cannot contain more than 50 fields.");
+  const groups = normalizeSettingGroups(value.groups);
+  const groupIds = new Set(groups?.map((group) => group.id) ?? []);
   const keys = new Set;
   const fields = value.fields.map((field) => {
     if (!isRecord(field) || typeof field.key !== "string" || !SETTING_KEY_PATTERN.test(field.key)) {
@@ -340,12 +478,20 @@ var normalizePluginSettings = (value) => {
       throw new Error(`Plugin setting ${field.key} requires a label of at most 200 characters.`);
     if (typeof field.description === "string" && field.description.length > 1000)
       throw new Error(`Plugin setting ${field.key} description is too long.`);
+    if (field.group !== undefined) {
+      if (typeof field.group !== "string" || !SETTING_GROUP_ID_PATTERN.test(field.group) || !groupIds.has(field.group)) {
+        throw new Error(`Plugin setting ${field.key} references unknown group: ${String(field.group)}.`);
+      }
+    }
+    const icon = normalizeSettingIcon(field.icon, field.key);
     const list = normalizeSettingList(field, field.key);
     const optionValues = field.type === "select" && Array.isArray(field.options) ? field.options.filter(isRecord).map((option) => String(option.value)) : [];
     const locales = normalizeSettingLocales(field.locales, field.key, String(field.type), optionValues);
     const common = {
       key: field.key,
       label: field.label.trim(),
+      ...typeof field.group === "string" ? { group: field.group } : {},
+      ...icon ? { icon } : {},
       ...locales ? { locales } : {},
       ...typeof field.description === "string" && field.description.trim() ? { description: field.description.trim() } : {},
       ...field.required === true ? { required: true } : {},
@@ -404,13 +550,19 @@ var normalizePluginSettings = (value) => {
     }
     throw new Error(`Plugin setting ${field.key} has an unsupported type.`);
   });
-  return { fields };
+  return {
+    ...groups ? { groups } : {},
+    fields
+  };
 };
-var parseExtensionManifest = (value) => {
+var parseExtensionManifest = (value, options) => {
   if (!isRecord(value))
     throw new Error("Extension manifest must be an object.");
   assertCommonManifest(value);
   const locales = normalizeExtensionLocales(value.locales, `Extension ${String(value.id)}`);
+  const platforms = value.platforms === undefined ? undefined : Array.isArray(value.platforms) && value.platforms.every((platform) => ["web", "desktop", "android", "ios"].includes(String(platform))) ? [...new Set(value.platforms.map(String))] : (() => {
+    throw new Error("Extension platforms contains an unsupported platform.");
+  })();
   if (value.type === "plugin") {
     if (value.apiVersion !== PLUGIN_API_VERSION)
       throw new Error(`Unsupported plugin API version: ${String(value.apiVersion)}`);
@@ -432,9 +584,6 @@ var parseExtensionManifest = (value) => {
     if (networkHosts?.some((host) => !/^(?:\*\.)?[a-z0-9](?:[a-z0-9.-]*[a-z0-9])?$/i.test(host))) {
       throw new Error("networkHosts entries must be hostnames without a scheme, port, or path.");
     }
-    const platforms = value.platforms === undefined ? undefined : Array.isArray(value.platforms) && value.platforms.every((platform) => ["web", "desktop", "android", "ios"].includes(String(platform))) ? [...new Set(value.platforms.map(String))] : (() => {
-      throw new Error("Plugin platforms contains an unsupported platform.");
-    })();
     const settings = value.settings === undefined ? undefined : normalizePluginSettings(value.settings);
     return {
       ...value,
@@ -452,17 +601,38 @@ var parseExtensionManifest = (value) => {
     if (!Array.isArray(value.modes) || value.modes.length === 0 || value.modes.some((mode) => mode !== "light" && mode !== "dark")) {
       throw new Error("Theme modes must contain light and/or dark.");
     }
+    const modes = [...new Set(value.modes)];
+    if (modes.includes("light") && value.light === undefined) {
+      throw new Error('Theme modes includes "light", so light tokens are required.');
+    }
+    if (modes.includes("dark") && value.dark === undefined) {
+      throw new Error('Theme modes includes "dark", so dark tokens are required.');
+    }
+    const common = value.common === undefined ? undefined : normalizeThemeTokens(value.common, options);
+    const light = value.light === undefined ? undefined : normalizeThemeTokens(value.light, options);
+    const dark = value.dark === undefined ? undefined : normalizeThemeTokens(value.dark, options);
+    const description = typeof value.description === "string" && value.description.trim() ? value.description.trim() : undefined;
+    const author = typeof value.author === "string" && value.author.trim() ? value.author.trim() : undefined;
     return {
-      ...value,
       type: "theme",
-      modes: [...new Set(value.modes)],
-      light: normalizeThemeTokens(value.light),
-      dark: value.dark === undefined ? undefined : normalizeThemeTokens(value.dark),
-      ...locales ? { locales } : {}
+      id: value.id,
+      name: value.name.trim(),
+      version: value.version,
+      themeApiVersion: THEME_API_VERSION,
+      ...description ? { description } : {},
+      ...locales ? { locales } : {},
+      ...author ? { author } : {},
+      ...platforms ? { platforms } : {},
+      modes,
+      ...common ? { common } : {},
+      ...light ? { light } : {},
+      ...dark ? { dark } : {}
     };
   }
   throw new Error("Extension type must be plugin or theme.");
 };
+// src/marketplace.ts
+var MARKETPLACE_REGISTRY_VERSION = "1";
 var normalizeChecksum = (value, label) => {
   if (typeof value !== "string" || !/^[0-9a-f]{64}$/i.test(value))
     throw new Error(`${label} must be a SHA-256 hex digest.`);
@@ -638,19 +808,168 @@ var rememberMarketplaceRevocations = (existing, incoming) => {
   }
   return [...byId.values()].sort((left, right) => left.id.localeCompare(right.id));
 };
+// src/panel-chrome.ts
+var PANEL_CHROME_ID = /^[a-zA-Z][a-zA-Z0-9_-]{0,63}$/;
+var PANEL_ACTION_VARIANTS = new Set(["default", "primary", "ghost"]);
+var clipChromeText = (value, fallback = "", max = 200) => {
+  if (typeof value !== "string")
+    return fallback;
+  const trimmed = value.trim();
+  return trimmed.length > max ? trimmed.slice(0, max) : trimmed;
+};
+var normalizePanelAction = (value) => {
+  if (!isRecord(value) || typeof value.id !== "string" || !PANEL_CHROME_ID.test(value.id))
+    return null;
+  const label = clipChromeText(value.label);
+  if (!label)
+    return null;
+  const variant = PANEL_ACTION_VARIANTS.has(value.variant) ? value.variant : undefined;
+  return { id: value.id, label, ...variant ? { variant } : {}, ...value.disabled === true ? { disabled: true } : {} };
+};
+var normalizePanelOptions = (value) => {
+  if (!Array.isArray(value))
+    return [];
+  const options = [];
+  for (const item of value.slice(0, 24)) {
+    if (!isRecord(item) || typeof item.value !== "string" || !item.value || item.value.length > 64)
+      continue;
+    const label = clipChromeText(item.label, item.value);
+    options.push({ value: item.value, label });
+  }
+  return options;
+};
+var normalizeToolbarItem = (value) => {
+  if (!isRecord(value) || typeof value.key !== "string" || !PANEL_CHROME_ID.test(value.key))
+    return null;
+  if (value.type === "search") {
+    return {
+      type: "search",
+      key: value.key,
+      ...typeof value.placeholder === "string" ? { placeholder: clipChromeText(value.placeholder, "", 80) } : {},
+      ...typeof value.value === "string" ? { value: value.value.slice(0, 200) } : {}
+    };
+  }
+  if (value.type === "tabs" || value.type === "select") {
+    const options = normalizePanelOptions(value.options);
+    if (!options.length)
+      return null;
+    const selected = typeof value.value === "string" && options.some((option) => option.value === value.value) ? value.value : options[0].value;
+    return {
+      type: value.type,
+      key: value.key,
+      value: selected,
+      options,
+      ...value.type === "select" && typeof value.label === "string" ? { label: clipChromeText(value.label, "", 40) } : {}
+    };
+  }
+  if (value.type === "button") {
+    const action = normalizePanelAction({ ...value, id: value.key });
+    if (!action)
+      return null;
+    return { type: "button", key: value.key, label: action.label, ...action.variant ? { variant: action.variant } : {}, ...action.disabled ? { disabled: true } : {} };
+  }
+  return null;
+};
+var normalizePluginPanelChrome = (value) => {
+  if (!isRecord(value))
+    return {};
+  const chrome = {};
+  if (isRecord(value.header)) {
+    const actions = Array.isArray(value.header.actions) ? value.header.actions.map(normalizePanelAction).filter((action) => Boolean(action)).slice(0, 8) : [];
+    chrome.header = {
+      ...typeof value.header.title === "string" ? { title: clipChromeText(value.header.title, "", 80) } : {},
+      ...value.header.description === null ? { description: null } : typeof value.header.description === "string" ? { description: clipChromeText(value.header.description, "", 200) } : {},
+      ...actions.length ? { actions } : {}
+    };
+  }
+  if (Array.isArray(value.toolbar)) {
+    chrome.toolbar = value.toolbar.map(normalizeToolbarItem).filter((item) => Boolean(item)).slice(0, 16);
+  }
+  if (value.empty === null)
+    chrome.empty = null;
+  else if (isRecord(value.empty)) {
+    const title = clipChromeText(value.empty.title, "", 80);
+    if (title) {
+      chrome.empty = {
+        title,
+        ...typeof value.empty.description === "string" ? { description: clipChromeText(value.empty.description) } : {},
+        ...normalizePanelAction(value.empty.action) ? { action: normalizePanelAction(value.empty.action) } : {}
+      };
+    }
+  }
+  if (typeof value.onAction === "function")
+    chrome.onAction = value.onAction;
+  if (typeof value.onChange === "function")
+    chrome.onChange = value.onChange;
+  return chrome;
+};
+
+// src/index.ts
+var PLUGIN_WINDOW_MATERIALS = [
+  "none",
+  "glass",
+  "mica",
+  "sidebar",
+  "hud"
+];
+var PLUGIN_AGENT_SESSION_SOURCES = [
+  "claude-code",
+  "codex",
+  "antigravity"
+];
+var PLUGIN_API_ERROR_CODES = [
+  "NOTE_CONFLICT",
+  "RESOURCE_CONFLICT",
+  "INVALID_MARKDOWN_EDIT",
+  "STRUCTURED_NOTE_REQUIRED",
+  "INVALID_STRUCTURED_EDIT",
+  "NOTE_TYPE_MISMATCH",
+  "TABLE_DATA_CHANGES_REQUIRED",
+  "HOST_UPGRADE_REQUIRED"
+];
+var PLUGIN_SIDEBAR_ICONS = [
+  "layout-grid",
+  "list-todo",
+  "calendar",
+  "bell",
+  "inbox",
+  "sparkles",
+  "bookmark",
+  "compass",
+  "puzzle",
+  "rss",
+  "network"
+];
+var PLUGIN_EDITOR_ACTION_ICONS = [
+  "calendar-clock",
+  "list-todo",
+  "bell",
+  "sparkles",
+  "puzzle"
+];
+var PLUGIN_LOG_LEVELS = ["debug", "info", "warn", "error"];
+var definePlugin = (plugin) => plugin;
 export {
+  resolveThemeTokens,
   rememberMarketplaceRevocations,
   parseMarketplaceRegistry,
   parseExtensionManifest,
   normalizePluginPanelChrome,
   mergeCommunityMarketplace,
   isReservedMarketplacePluginId,
+  getThemeContrastWarnings,
   defineTheme,
   definePlugin,
   THEME_TOKEN_NAMES,
   THEME_API_VERSION,
+  PLUGIN_WINDOW_MATERIALS,
+  PLUGIN_SIDEBAR_ICONS,
+  PLUGIN_SETTING_ICONS,
   PLUGIN_PERMISSIONS,
+  PLUGIN_LOG_LEVELS,
+  PLUGIN_EDITOR_ACTION_ICONS,
   PLUGIN_API_VERSION,
   PLUGIN_API_ERROR_CODES,
+  PLUGIN_AGENT_SESSION_SOURCES,
   MARKETPLACE_REGISTRY_VERSION
 };

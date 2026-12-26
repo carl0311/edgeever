@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type RefObject } from "react";
 import type { UseMutationResult } from "@tanstack/react-query";
 import { File as ExpoFile } from "expo-file-system";
-import { BackHandler, Platform } from "react-native";
+import { AppState, BackHandler, Platform, type AppStateStatus } from "react-native";
 import {
   DEFAULT_MEMO_TITLE,
   docToMarkdown,
@@ -10,17 +10,17 @@ import {
   type MemoDetail,
   type Notebook,
   type TiptapDoc,
-} from "@edgeever/shared";
+} from "@edgeever/shared/mobile-native";
 import { Alert } from "../components/LocalizedText";
-import type { LocalTiptapEditorRef } from "../components/LocalTiptapEditor";
+import type { LocalTiptapEditorRef } from "../components/local-tiptap/types";
 import {
-  applyMobileEditorUpload,
-  cancelMobileEditorUpload,
   flushMobileEditor,
+  uploadAndPersistMobileEditorAssets,
 } from "../lib/mobile-editor-controller";
+import { getMobileAudioRecorderCopy } from "../lib/mobile-audio-recorder";
 import { clearMobileMemoDraft, writeMobileMemoDraft, type MobileMemoDraft } from "../lib/mobile-drafts";
 import { prepareUploadAsset } from "../lib/mobile-image-upload";
-import { localizeMissingNotebookName, useMobileLocale } from "../lib/mobile-locale";
+import { localizeMissingNotebookName, useMobileLocale, getMobileCatalog, formatMobileCopy, type MobileLocale } from "../lib/mobile-locale";
 import { useSession } from "../lib/session";
 import { recordEditorStartup } from "../lib/startup-performance";
 import { safeDomCall } from "../lib/safe-dom-call";
@@ -28,6 +28,12 @@ import { showEdgeEverKeyboard } from "../../modules/edgeever-keyboard";
 import { parseTags } from "../screens/workspace-utils";
 import type { MobileMemoUpdatePayload } from "../screens/workspace-memo-cache";
 import { resolveEditorCloseAction } from "./mobile-editor-close";
+import {
+  getMobileEditorSaveChrome,
+  MOBILE_EDITOR_AUTOSAVE_DELAY_MS,
+  shouldScheduleMobileEditorAutosave,
+} from "./mobile-editor-save-chrome";
+import { useMobileAudioRecorder } from "./useMobileAudioRecorder";
 import { useMobileEditorResourceActions } from "./useMobileEditorResourceActions";
 import { useMobileEditorUploadAsset } from "./useMobileEditorUploadAsset";
 import { useMobileSelectionAi } from "./useMobileSelectionAi";
@@ -41,7 +47,7 @@ import { uploadMobileResource } from "../lib/mobile-resource-upload";
 export type MobileMemoUpdateMutation = UseMutationResult<
   MemoDetail,
   Error,
-  { memo: MemoDetail; payload: MobileMemoUpdatePayload }
+  { localOnly?: boolean; memo: MemoDetail; payload: MobileMemoUpdatePayload }
 >;
 
 export const resolveEditableMemoTitle = (title?: string | null) => {
@@ -59,19 +65,15 @@ const createLocalImagePreviewDataUrl = async (asset: { mimeType?: string | null;
 };
 
 const alertProtectedImageLoadFailure = (
-  locale: "zh-CN" | "en-US" | "ja" | "pl",
+  locale: MobileLocale,
   failure: ProtectedResourceLoadFailure
 ) => {
   const statusLabel = failure.status != null
     ? String(failure.status)
-    : locale !== "zh-CN"
-      ? "network error"
-      : "网络错误";
+    : getMobileCatalog(locale).mobile.common.networkError;
   Alert.alert(
-    locale !== "zh-CN" ? "Image failed to load" : "图片加载失败",
-    locale !== "zh-CN"
-      ? `Could not load a note image (${statusLabel}). Check the network and try again.`
-      : `笔记中的图片未能加载（${statusLabel}）。请检查网络后重试。`
+    getMobileCatalog(locale).mobile.common.imageLoadFailed,
+    formatMobileCopy(getMobileCatalog(locale).mobile.common.noteImageLoadFailed, { status: statusLabel })
   );
 };
 
@@ -140,23 +142,25 @@ export const useMobileRichEditor = ({
   const [draftRestored, setDraftRestored] = useState(Boolean(restoredDraft));
   const [ready, setReady] = useState(alreadyReady);
   const [dirty, setDirty] = useState(Boolean(restoredDraft));
+  const [autosaveGeneration, setAutosaveGeneration] = useState(0);
   const [saving, setSaving] = useState(false);
   const [uploading, setUploading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [resourceTarget, setResourceTarget] = useState<MobileResourceTarget | null>(null);
   const { pickUploadAssets, uploadSourcePicker } = useMobileEditorUploadAsset();
+  const { recordAudioAsset, audioRecorderModal } = useMobileAudioRecorder();
   const notebookLabel = notebooks.find((notebook) => notebook.id === notebookId)?.name ?? localizeMissingNotebookName(resolvedLocale);
-  const saveLabel = error
-    ? "保存失败"
-    : saving
-      ? "保存中"
-      : uploading
-        ? "上传中"
-        : dirty
-          ? (draftRestored ? "本地草稿" : "未保存")
-          : ready
-            ? "已保存"
-            : "加载中";
+  const saveChrome = getMobileEditorSaveChrome({
+    dirty,
+    draftRestored,
+    error: Boolean(error),
+    ready,
+    saving,
+    uploading,
+  });
+  const scheduleAutosave = () => {
+    setAutosaveGeneration((current) => current + 1);
+  };
   const titleRef = useRef(title);
   const tagsTextRef = useRef(tagsText);
   const notebookIdRef = useRef(notebookId);
@@ -243,6 +247,7 @@ export const useMobileRichEditor = ({
     contentMarkdownRef.current = docToMarkdown(contentJson);
     dirtyRef.current = true;
     setDirty(true);
+    scheduleAutosave();
     setError(null);
     flushResolverRef.current?.();
     flushResolverRef.current = null;
@@ -257,21 +262,28 @@ export const useMobileRichEditor = ({
     });
   };
 
-  const save = async () => {
+  const save = async (options?: { localOnly?: boolean }) => {
     const currentMemo = memoBaseRef.current;
-    if (!currentMemo || savingRef.current || !notebookIdRef.current) {
+    if (!currentMemo || !notebookIdRef.current) {
+      return null;
+    }
+    if (!options?.localOnly && savingRef.current) {
       return null;
     }
     if (!dirtyRef.current) {
       return currentMemo;
     }
     const dirtyGenerationAtStart = contentSnapshotRef.current;
-    savingRef.current = true;
-    setSaving(true);
-    setError(null);
+    const isBackgroundLocalOnly = Boolean(options?.localOnly);
+    if (!isBackgroundLocalOnly) {
+      savingRef.current = true;
+      setSaving(true);
+      setError(null);
+    }
 
     try {
       const savedMemo = await updateMutation.mutateAsync({
+        localOnly: isBackgroundLocalOnly,
         memo: currentMemo,
         payload: {
           title: titleRef.current.trim() || DEFAULT_MEMO_TITLE,
@@ -287,21 +299,29 @@ export const useMobileRichEditor = ({
         dirtyRef.current = false;
         setDirty(false);
       } else {
+        // Edits landed while this save was in flight. Bump the generation so
+        // the next autosave waits out another quiet period instead of firing
+        // on the stale timer that already elapsed.
         dirtyRef.current = true;
         setDirty(true);
+        scheduleAutosave();
       }
       setDraftRestored(false);
       return savedMemo;
     } catch (saveError) {
-      closingRef.current = false;
-      setError(saveError instanceof Error ? saveError.message : "保存失败");
+      if (!isBackgroundLocalOnly) {
+        closingRef.current = false;
+        setError(saveError instanceof Error ? saveError.message : "保存失败");
+      }
       return null;
     } finally {
-      savingRef.current = false;
-      setSaving(false);
-      // A back/done tap during autosave is remembered and finished here.
-      if (closingRef.current && !closeInFlightRef.current) {
-        void requestCloseRef.current();
+      if (!isBackgroundLocalOnly) {
+        savingRef.current = false;
+        setSaving(false);
+        // A back/done tap during autosave is remembered and finished here.
+        if (closingRef.current && !closeInFlightRef.current) {
+          void requestCloseRef.current();
+        }
       }
     }
   };
@@ -365,6 +385,35 @@ export const useMobileRichEditor = ({
     return () => subscription.remove();
   }, [active, handleHardwareBack]);
 
+  const uploadEditorAssets = async (assets: Parameters<typeof prepareUploadAsset>[0][]) => {
+    const currentMemo = memoBaseRef.current;
+    if (!client || !currentMemo || uploadingRef.current || !assets.length) {
+      return;
+    }
+    await uploadAndPersistMobileEditorAssets({
+      assets,
+      attachmentPrefix: getMobileCatalog(resolvedLocale).mobile.common.attachmentPrefix,
+      contentJsonRef,
+      contentMarkdownRef,
+      contentSnapshotRef,
+      createImagePreviewDataUrl: createLocalImagePreviewDataUrl,
+      createUploadId: createMobileImageUploadId,
+      editorRef,
+      flushEditor,
+      markDirty: () => {
+        dirtyRef.current = true;
+        setDirty(true);
+        scheduleAutosave();
+      },
+      prepareAsset: (asset) => prepareUploadAsset(asset, imageCompressionEnabled),
+      save,
+      setError,
+      setUploading,
+      uploadResource: (uploadAsset) => uploadMobileResource(client, currentMemo.id, uploadAsset),
+      uploadingRef,
+    });
+  };
+
   const pickAndUploadImage = async () => {
     const currentMemo = memoBaseRef.current;
     if (!client || !currentMemo || uploadingRef.current) {
@@ -378,34 +427,24 @@ export const useMobileRichEditor = ({
     if (!assets.length) {
       return;
     }
+    await uploadEditorAssets(assets);
+  };
 
-    let uploadId: string | null = null;
-    const sources: string[] = [];
-    uploadingRef.current = true;
-    setUploading(true);
-    setError(null);
-    try {
-      for (const asset of assets) {
-        const isImage = asset.mimeType?.startsWith("image/") ?? false;
-        uploadId = isImage ? createMobileImageUploadId() : null;
-        if (isImage && uploadId) {
-          const previewDataUrl = await createLocalImagePreviewDataUrl(asset);
-          safeDomCall(() => editorRef.current?.beginImageUpload(uploadId, previewDataUrl));
-        }
-        const uploadAsset = await prepareUploadAsset(asset, imageCompressionEnabled);
-        const { resource } = await uploadMobileResource(client, currentMemo.id, uploadAsset);
-        applyMobileEditorUpload(editorRef, resource, uploadId, uploadAsset.name || (resource.kind === "image" ? "图片" : "附件"));
-        if (resource.kind === "image") sources.push(resource.url);
-        uploadId = null;
-      }
-    } catch (uploadError) {
-      cancelMobileEditorUpload(editorRef, uploadId);
-      setError(uploadError instanceof Error ? uploadError.message : "附件上传失败");
-    } finally {
-      safeDomCall(() => editorRef.current?.finishImageBatch(sources));
-      uploadingRef.current = false;
-      setUploading(false);
+  const recordAndUploadAudio = async () => {
+    const currentMemo = memoBaseRef.current;
+    if (!client || !currentMemo || uploadingRef.current) {
+      return;
     }
+    if (currentMemo.id.startsWith("local:")) {
+      const copy = getMobileAudioRecorderCopy(resolvedLocale);
+      Alert.alert(copy.syncingNoteTitle, copy.syncingNoteMessage);
+      return;
+    }
+    const asset = await recordAudioAsset();
+    if (!asset) {
+      return;
+    }
+    await uploadEditorAssets([asset]);
   };
 
   const canMutateEditorResource = useCallback(
@@ -416,6 +455,8 @@ export const useMobileRichEditor = ({
     deleteResource,
     downloadResource,
     loadEditorResource,
+    loadVideoThumbnail,
+    openResourceWithApp,
     renameResource,
     saveResourceAs,
     selectResource,
@@ -452,22 +493,77 @@ export const useMobileRichEditor = ({
   }, [active, dirty, memo, notebookId, tagsText, title]);
 
   useEffect(() => {
-    if (!active || !memoBaseRef.current || !dirty || !ready || savingRef.current || uploadingRef.current || closingRef.current) {
+    if (!memoBaseRef.current || !shouldScheduleMobileEditorAutosave({
+      active,
+      closing: closingRef.current,
+      dirty,
+      ready,
+      saving: savingRef.current,
+      uploading: uploadingRef.current,
+    })) {
       return;
     }
     const timeout = setTimeout(() => {
-      void flushEditor().then(save);
-    }, 1200);
+      void flushEditor().then(() => save());
+    }, MOBILE_EDITOR_AUTOSAVE_DELAY_MS);
     return () => clearTimeout(timeout);
-  }, [active, dirty, memo, notebookId, ready, tagsText, title]);
+  }, [active, autosaveGeneration, dirty, memo, notebookId, ready, tagsText, title]);
+
+  const saveForBackgroundRef = useRef<() => void>(() => undefined);
+  saveForBackgroundRef.current = () => {
+    const currentMemo = memoBaseRef.current;
+    if (!currentMemo || uploadingRef.current || closingRef.current) {
+      return;
+    }
+    const persistLocalNow = () => {
+      const activeMemo = memoBaseRef.current;
+      if (!activeMemo || !dirtyRef.current) {
+        return;
+      }
+      void writeMobileMemoDraft({
+        memoId: activeMemo.id,
+        expectedRevision: activeMemo.revision,
+        title: titleRef.current.trim(),
+        contentMarkdown: contentMarkdownRef.current,
+        notebookId: notebookIdRef.current,
+        tagsText: tagsTextRef.current,
+        updatedAt: new Date().toISOString(),
+      }).catch(() => undefined);
+      void save({ localOnly: true });
+    };
+    // Stage 1: persist already-known native/WebView state to SQLite + outbox immediately.
+    persistLocalNow();
+    // Stage 2: short-timeout WebView flush catches keystrokes still inside the 500ms debounce window.
+    void flushMobileEditor(editorRef, flushResolverRef, 300).then(() => {
+      if (uploadingRef.current || closingRef.current) {
+        return;
+      }
+      persistLocalNow();
+    });
+  };
+
+  useEffect(() => {
+    if (!active) {
+      return;
+    }
+    const subscription = AppState.addEventListener("change", (nextState: AppStateStatus) => {
+      if (nextState === "active") {
+        return;
+      }
+      saveForBackgroundRef.current();
+    });
+    return () => subscription.remove();
+  }, [active]);
 
   const markDirty = () => {
     dirtyRef.current = true;
     setDirty(true);
+    scheduleAutosave();
   };
 
   return {
     aiPromptsJson,
+    audioRecorderModal,
     cancelSelectionAi,
     contentMarkdown: contentMarkdownRef.current,
     deleteResource,
@@ -476,18 +572,22 @@ export const useMobileRichEditor = ({
     draftRestored,
     error,
     loadEditorResource,
+    loadVideoThumbnail,
     markDirty,
     notebookId,
     notebookLabel,
     notebookPickerOpen,
+    openResourceWithApp,
     persistDraft,
     pickAndUploadImage,
+    recordAndUploadAudio,
     ready,
     renameResource,
     requestClose,
     requestSelectionAi,
     resourceTarget,
-    saveLabel,
+    saveEmphasized: saveChrome.emphasized,
+    saveLabel: saveChrome.label,
     saveResourceAs,
     saving,
     selectResource,

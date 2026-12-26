@@ -1,18 +1,17 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState, type RefObject } from "react";
 import { useTranslation } from "react-i18next";
 import type { Editor } from "@tiptap/react";
-import { docToMarkdown, markdownToDoc, type MemoDetail, type TiptapDoc } from "@edgeever/shared";
+import { docToMarkdown, markdownToDoc, type MemoDetail, type ResolvedNoteProse, type TiptapDoc } from "@edgeever/shared";
+import { useMermaidTheme } from "@/components/ThemeProvider";
 import type { MemoDocumentActionRequest } from "@/lib/app-helpers";
-import { buildSingleNoteMarkdown, downloadMarkdownFile } from "@/lib/note-markdown-export";
-import { downloadNoteHtmlFile, getHtmlImageEmbedNoticeKind } from "@/lib/note-html-export";
-import { NOTE_HTML_FULL_STYLES } from "@/lib/note-html-export-assets";
+import { notePrintAppearanceFromProse } from "@/lib/note-print-appearance";
 import { openNotePrintPreview, serializeNoteDocumentForPrint } from "@/lib/note-print";
-import type { NoteImageFormat } from "@/lib/note-image-export";
-import { copyEditorToWeChat, copyMarkdownToWeChat } from "@/lib/wechat-copy";
 import { formatDateTime, parseTagsText } from "@/lib/utils";
 import type { ShareNoteImageSource } from "@/components/dialogs/ShareNoteImageDialog";
 import { dispatchMemoDocumentAction, resolveEditorExportContent } from "./editor-document-actions";
 import { isEditorReady } from "./editor-pane-helpers";
+import type { MarkdownSourceEditorRef } from "./MarkdownSourceEditor";
+import { captureMarkdownImageSelection, captureRichImageSelection, imageSelectionDocument, type NoteImageSelection } from "./note-image-selection";
 
 export type WechatCopyState = "idle" | "copying" | "copied" | "error";
 
@@ -20,11 +19,15 @@ export const useEditorDocumentActions = ({
   canShareMemo,
   documentActionRequest,
   editor,
+  editorInstanceMemoKey,
+  editorIsHydratedForCurrentMemo,
   effectiveReadOnly,
   getMobilePlainTextValue,
   hydratedEditorMemoId,
   markdownSource,
+  markdownSourceEditorRef,
   memo,
+  noteProse,
   notebookName,
   onDocumentActionConsumed,
   onSaveAsTemplate,
@@ -36,11 +39,15 @@ export const useEditorDocumentActions = ({
   canShareMemo: boolean;
   documentActionRequest?: MemoDocumentActionRequest | null;
   editor: Editor | null;
+  editorInstanceMemoKey: string | null;
+  editorIsHydratedForCurrentMemo: boolean;
   effectiveReadOnly: boolean;
   getMobilePlainTextValue: () => string;
   hydratedEditorMemoId: string | null;
   markdownSource: string;
+  markdownSourceEditorRef: RefObject<MarkdownSourceEditorRef | null>;
   memo: MemoDetail | null;
+  noteProse: ResolvedNoteProse;
   notebookName: string;
   onDocumentActionConsumed?: (requestId: number) => void;
   onSaveAsTemplate: (memo: MemoDetail, name: string) => Promise<void>;
@@ -50,10 +57,12 @@ export const useEditorDocumentActions = ({
   useMobilePlainTextEditor: boolean;
 }) => {
   const { t, i18n } = useTranslation();
+  const { mermaidTheme } = useMermaidTheme();
   const [shareOpen, setShareOpen] = useState(false);
-  const [imageShareOpen, setImageShareOpen] = useState(false);
   const [imageShareSource, setImageShareSource] = useState<ShareNoteImageSource | null>(null);
+  const menuSelection = useRef<NoteImageSelection | null>(null);
   const [wechatCopyState, setWechatCopyState] = useState<WechatCopyState>("idle");
+  const [wechatCopyError, setWechatCopyError] = useState<string | null>(null);
   const wechatCopyPendingRef = useRef(false);
   const wechatCopyResetTimerRef = useRef<number | null>(null);
 
@@ -84,7 +93,9 @@ export const useEditorDocumentActions = ({
       window.clearTimeout(wechatCopyResetTimerRef.current);
     }
     setWechatCopyState("copying");
+    setWechatCopyError(null);
     try {
+      const { copyEditorToWeChat, copyMarkdownToWeChat } = await import("@/lib/wechat-copy");
       if (useMarkdownSourceEditor) {
         await copyMarkdownToWeChat(markdownSource);
       } else {
@@ -92,9 +103,11 @@ export const useEditorDocumentActions = ({
       }
       setWechatCopyState("copied");
       wechatCopyResetTimerRef.current = window.setTimeout(() => setWechatCopyState("idle"), 2200);
-    } catch {
+    } catch (error) {
+      const { publishImageErrorMessage } = await import("@/lib/publish-image-host");
+      setWechatCopyError(publishImageErrorMessage(error));
       setWechatCopyState("error");
-      wechatCopyResetTimerRef.current = window.setTimeout(() => setWechatCopyState("idle"), 2600);
+      wechatCopyResetTimerRef.current = window.setTimeout(() => setWechatCopyState("idle"), 8000);
     } finally {
       wechatCopyPendingRef.current = false;
     }
@@ -119,6 +132,7 @@ export const useEditorDocumentActions = ({
         updatedAt: formatDateTime(memo.updatedAt),
         html: serializeNoteDocumentForPrint(editor, content.document),
         language: i18n.resolvedLanguage ?? i18n.language,
+        appearance: notePrintAppearanceFromProse(noteProse, mermaidTheme),
         labels: {
           close: t("editor.pdfExport.close"),
           error: t("editor.pdfExport.error"),
@@ -134,7 +148,7 @@ export const useEditorDocumentActions = ({
     if (!opened) {
       window.alert(t("editor.pdfExport.popupBlocked"));
     }
-  }, [editor, i18n.language, i18n.resolvedLanguage, memo, notebookName, resolveExportContent, t, tagsText, title]);
+  }, [editor, i18n.language, i18n.resolvedLanguage, memo, mermaidTheme, noteProse, notebookName, resolveExportContent, t, tagsText, title]);
 
   const handleExportMarkdown = useCallback(() => {
     const content = resolveExportContent();
@@ -142,7 +156,9 @@ export const useEditorDocumentActions = ({
       return;
     }
 
-    downloadMarkdownFile(buildSingleNoteMarkdown(content.markdown, title, parseTagsText(tagsText)), title, t("common.untitledMemo"));
+    void import("@/lib/note-markdown-export").then(({ buildSingleNoteMarkdown, downloadMarkdownFile }) => {
+      downloadMarkdownFile(buildSingleNoteMarkdown(content.markdown, title, parseTagsText(tagsText)), title, t("common.untitledMemo"));
+    });
   }, [memo, notebookName, resolveExportContent, t, tagsText, title]);
 
   const handleExportHtml = useCallback(async () => {
@@ -152,6 +168,10 @@ export const useEditorDocumentActions = ({
     }
 
     try {
+      const [{ downloadNoteHtmlFile, getHtmlImageEmbedNoticeKind }, { NOTE_HTML_FULL_STYLES }] = await Promise.all([
+        import("@/lib/note-html-export"),
+        import("@/lib/note-html-export-assets"),
+      ]);
       const { images } = await downloadNoteHtmlFile({
         bodyHtml: serializeNoteDocumentForPrint(editor, content.document),
         title: title.trim() || t("common.untitledMemo"),
@@ -180,29 +200,35 @@ export const useEditorDocumentActions = ({
     }
   }, [editor, i18n.language, i18n.resolvedLanguage, memo, notebookName, resolveExportContent, t, tagsText, title]);
 
-  const buildImageExportOptions = useCallback((format: NoteImageFormat) => {
+  useLayoutEffect(() => {
+    menuSelection.current = null;
+    setImageShareSource(null);
+  }, [editorInstanceMemoKey]);
+
+  const handleMoreMenuOpenChange = (open: boolean) => {
+    menuSelection.current = null;
+    if (!open || !editorIsHydratedForCurrentMemo || useMobilePlainTextEditor || !isEditorReady(editor)) return;
+    menuSelection.current = useMarkdownSourceEditor
+      ? captureMarkdownImageSelection(markdownSourceEditorRef.current)
+      : captureRichImageSelection(editor);
+  };
+
+  const openImageShare = useCallback((selection: NoteImageSelection | null) => {
+    if (!isEditorReady(editor) || !memo || !editorIsHydratedForCurrentMemo) return;
     const content = resolveExportContent();
-    if (!isEditorReady(editor) || !content || !memo) return;
-    return {
+    if (!content) return;
+    const selectedDoc = selection && imageSelectionDocument(selection);
+    setImageShareSource({
       bodyHtml: serializeNoteDocumentForPrint(editor, content.document),
+      selectionBodyHtml: selectedDoc ? serializeNoteDocumentForPrint(editor, selectedDoc) : undefined,
       title: title.trim() || t("common.untitledMemo"),
       notebook: notebookName,
       tags: parseTagsText(tagsText),
       updatedAt: formatDateTime(memo.updatedAt),
       language: i18n.resolvedLanguage ?? i18n.language,
       fallbackTitle: t("common.untitledMemo"),
-      format,
-      styles: NOTE_HTML_FULL_STYLES,
-    };
-  }, [editor, i18n.language, i18n.resolvedLanguage, memo, notebookName, resolveExportContent, t, tagsText, title]);
-
-  const handleOpenImageShare = useCallback(() => {
-    const options = buildImageExportOptions("png");
-    if (!options) return;
-    const { format: _format, ...source } = options;
-    setImageShareSource(source);
-    setImageShareOpen(true);
-  }, [buildImageExportOptions]);
+    });
+  }, [editor, editorIsHydratedForCurrentMemo, i18n.language, i18n.resolvedLanguage, memo, notebookName, resolveExportContent, t, tagsText, title]);
 
   const handleSaveAsTemplate = useCallback(() => {
     if (!memo || effectiveReadOnly) {
@@ -250,7 +276,7 @@ export const useEditorDocumentActions = ({
         share: () => {
           if (canShareMemo) setShareOpen(true);
         },
-        shareImage: handleOpenImageShare,
+        shareImage: () => openImageShare(null),
         copyWeChat: () => void handleCopyToWeChat(),
       },
       documentActionRequest.printWindow,
@@ -263,7 +289,7 @@ export const useEditorDocumentActions = ({
     handleExportHtml,
     handleExportMarkdown,
     handleExportPdf,
-    handleOpenImageShare,
+    openImageShare,
     handleSaveAsTemplate,
     hydratedEditorMemoId,
     memo,
@@ -275,13 +301,16 @@ export const useEditorDocumentActions = ({
     handleExportHtml,
     handleExportMarkdown,
     handleExportPdf,
-    handleOpenImageShare,
+    handleMoreMenuOpenChange,
+    handleOpenImageShare: () => openImageShare(menuSelection.current),
     handleSaveAsTemplate,
-    imageShareOpen,
     imageShareSource,
-    setImageShareOpen,
+    handleImageShareOpenChange: (open: boolean) => {
+      if (!open) setImageShareSource(null);
+    },
     setShareOpen,
     shareOpen,
     wechatCopyState,
+    wechatCopyError,
   };
 };

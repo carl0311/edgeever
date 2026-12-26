@@ -2,13 +2,16 @@ import {
   FileAttachment as BaseFileAttachment,
   formatAttachmentMetadata,
   getAttachmentFilenameFromLabel,
+  getResourceIdFromUrl,
   resolveAttachmentKind,
   resolveFileDisplayMode,
+  resourceUrlsReferToSameAttachment,
 } from "@edgeever/shared";
 import { useContext, useState } from "react";
 import { NodeViewWrapper, ReactNodeViewRenderer, type NodeViewProps } from "@tiptap/react";
 import { ChevronDown, ChevronUp, Download, ExternalLink } from "lucide-react";
 import { useTranslation } from "react-i18next";
+import { AttachmentExternalLink } from "@/components/attachments/AttachmentExternalLink";
 import { AttachmentFileIcon } from "@/components/attachments/AttachmentFileIcon";
 import { AudioAttachmentPlayer } from "@/components/attachments/AudioAttachmentPlayer";
 import { DocxAttachmentPreview } from "@/components/attachments/DocxAttachmentPreview";
@@ -27,10 +30,17 @@ const FileAttachmentNodeView = ({ node, updateAttributes }: NodeViewProps) => {
   const [viewerElement, setViewerElement] = useState<HTMLSpanElement | null>(null);
   const [docxExpanded, setDocxExpanded] = useState(false);
   const transcriptContext = useContext(AttachmentTranscriptContext);
-  const activeTranscript = transcriptContext?.transcript?.target.element
-    && viewerElement?.contains(transcriptContext.transcript.target.element)
-    ? transcriptContext.transcript : null;
   const url = typeof node.attrs.url === "string" ? node.attrs.url : "";
+  const transcriptTarget = transcriptContext?.transcript?.target;
+  const activeTranscript = transcriptTarget && (
+    (transcriptTarget.element && viewerElement?.contains(transcriptTarget.element))
+    || (!transcriptTarget.element && (
+      resourceUrlsReferToSameAttachment(url, transcriptTarget.url)
+      || Boolean(transcriptTarget.resourceId && getResourceIdFromUrl(url) === transcriptTarget.resourceId)
+    ))
+  )
+    ? transcriptContext.transcript
+    : null;
   const label = typeof node.attrs.label === "string" ? node.attrs.label : "Attachment";
   const filename = typeof node.attrs.filename === "string" && node.attrs.filename
     ? node.attrs.filename
@@ -85,24 +95,23 @@ const FileAttachmentNodeView = ({ node, updateAttributes }: NodeViewProps) => {
               {identity}
             </button>
           ) : (
-            <a
+            <AttachmentExternalLink
               href={resolvedUrl}
-              target="_blank"
-              rel="noreferrer"
+              filename={filename || label}
               className="flex min-w-0 flex-1 items-center gap-2 text-left no-underline"
             >
               {identity}
-            </a>
+            </AttachmentExternalLink>
           )}
           <ButtonTooltip title={t("editor.resourceActions.download")}>
             <a className="pdf-viewer-action" href={downloadUrl} download={filename || label} aria-label={t("editor.resourceActions.download")}>
               <Download aria-hidden="true" />
             </a>
           </ButtonTooltip>
-          <ButtonTooltip title={t("pdfViewer.openExternal")}>
-            <a className="pdf-viewer-action" href={resolvedUrl} target="_blank" rel="noreferrer" aria-label={t("pdfViewer.openExternal")}>
+          <ButtonTooltip title={t(isDesktopResourceRuntime() ? "attachmentOpen.copyHint" : "pdfViewer.openExternal")}>
+            <AttachmentExternalLink className="pdf-viewer-action" href={resolvedUrl} filename={filename || label} iconOnly aria-label={t("pdfViewer.openExternal")}>
               <ExternalLink aria-hidden="true" />
-            </a>
+            </AttachmentExternalLink>
           </ButtonTooltip>
           {expandable ? (
             <ButtonTooltip title={expanded ? t("pdfViewer.collapse") : t("pdfViewer.expand")}>
@@ -125,6 +134,7 @@ const FileAttachmentNodeView = ({ node, updateAttributes }: NodeViewProps) => {
               src={resolvedUrl}
               label={t("audioPlayer.label", { filename: filename || label })}
               unavailableMessage={t("audioPlayer.unavailable")}
+              playbackRateLabel={(rate) => t("audioPlayer.playbackRate", { rate })}
             />
           </span>
         ) : null}

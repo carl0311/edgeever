@@ -1,3 +1,5 @@
+import { sha256Hex } from "./plugin-sha256";
+export { sha256Hex } from "./plugin-sha256";
 import { parseExtensionManifest, type ExtensionManifest, type PluginManifest } from "@edgeever/plugin-api";
 import type { CachedPluginPackage } from "@/lib/plugins/plugin-package-store";
 import { api, ApiRequestError } from "@/lib/api";
@@ -60,12 +62,6 @@ export const parseGithubRepositoryUrl = (input: string): GithubRepositoryCoordin
   const repository = parts[1].replace(/\.git$/i, "");
   if (!/^[a-z0-9](?:[a-z0-9-]{0,38})$/i.test(owner) || !/^[a-z0-9._-]+$/i.test(repository)) return null;
   return { owner, repository, repositoryUrl: `https://github.com/${owner}/${repository}` };
-};
-
-export const sha256Hex = async (value: string | ArrayBuffer) => {
-  const bytes = typeof value === "string" ? new TextEncoder().encode(value) : value;
-  const digest = await crypto.subtle.digest("SHA-256", bytes);
-  return [...new Uint8Array(digest)].map((byte) => byte.toString(16).padStart(2, "0")).join("");
 };
 
 const isGithubUnreachableError = (error: unknown) => {
@@ -417,7 +413,8 @@ export const downloadGithubExtension = async (
     downloadAsset(coordinates, release.tag_name, mainAsset, MAX_MAIN_JS_BYTES, downloadAssetBytes),
     stylesAsset ? downloadAsset(coordinates, release.tag_name, stylesAsset, MAX_STYLES_CSS_BYTES, downloadAssetBytes) : Promise.resolve(null),
   ]);
-  const releaseManifest = parseExtensionManifest(JSON.parse(new TextDecoder().decode(downloadedManifest.buffer)) as unknown);
+  const manifestText = new TextDecoder().decode(downloadedManifest.buffer);
+  const releaseManifest = parseExtensionManifest(JSON.parse(manifestText) as unknown);
   assertReleaseManifest(repositoryManifest, releaseManifest);
   if (releaseManifest.type !== "plugin") throw new Error("GitHub Release must contain a plugin manifest.");
   assertBundledEntry(releaseManifest);
@@ -430,6 +427,7 @@ export const downloadGithubExtension = async (
     pluginPackage: {
       pluginId: releaseManifest.id,
       version: releaseManifest.version,
+      manifestJson: manifestText,
       mainJs: new TextDecoder().decode(downloadedMain.buffer),
       stylesCss: downloadedStyles ? new TextDecoder().decode(downloadedStyles.buffer) : null,
       checksums: {
@@ -481,8 +479,9 @@ const downloadPinnedGithubRelease = async (
     256 * 1024,
     downloadAssetBytes,
   );
+  const manifestText = new TextDecoder().decode(downloadedManifest.buffer);
   const releaseManifest = parseExtensionManifest(
-    JSON.parse(new TextDecoder().decode(downloadedManifest.buffer)) as unknown,
+    JSON.parse(manifestText) as unknown,
   );
   if (releaseManifest.version !== expectedVersion) {
     throw new Error("Downloaded version does not match the marketplace verified version.");
@@ -513,6 +512,7 @@ const downloadPinnedGithubRelease = async (
     pluginPackage: {
       pluginId: releaseManifest.id,
       version: releaseManifest.version,
+      manifestJson: manifestText,
       mainJs: new TextDecoder().decode(downloadedMain.buffer),
       stylesCss: downloadedStyles ? new TextDecoder().decode(downloadedStyles.buffer) : null,
       checksums: {
@@ -552,6 +552,44 @@ export const downloadPinnedGithubExtension = async (
         downloadAssetBytes,
         requireStyles,
       );
+    } catch (error) {
+      lastError = error instanceof Error ? error : new Error(String(error));
+      if (!isMissingGithubAssetError(error)) throw lastError;
+    }
+  }
+  throw lastError ?? new Error(`GitHub Release ${version} or v${version} was not found.`);
+};
+
+export const downloadPinnedGithubManifest = async (
+  input: string,
+  version: string,
+  options: {
+    releaseTag?: string;
+    downloadAssetBytes?: GithubAssetDownloader;
+  } = {},
+): Promise<{ manifest: ExtensionManifest; manifestText: string; checksum: string; releaseTag: string }> => {
+  const coordinates = parseGithubRepositoryUrl(input);
+  if (!coordinates) throw new Error("Enter a public GitHub repository URL such as https://github.com/owner/repository.");
+  const downloadAssetBytes = options.downloadAssetBytes ?? downloadGithubAssetThroughApi;
+  const candidateTags = options.releaseTag
+    ? [...new Set([options.releaseTag, version, `v${version}`])]
+    : [version, `v${version}`];
+  let lastError: Error | null = null;
+  for (const releaseTag of candidateTags) {
+    try {
+      const downloadedManifest = await downloadAsset(
+        coordinates,
+        releaseTag,
+        namedReleaseAsset("manifest.json"),
+        256 * 1024,
+        downloadAssetBytes,
+      );
+      const manifestText = new TextDecoder().decode(downloadedManifest.buffer);
+      const manifest = parseExtensionManifest(JSON.parse(manifestText) as unknown);
+      if (manifest.version !== version) {
+        throw new Error("Downloaded version does not match the installed extension version.");
+      }
+      return { manifest, manifestText, checksum: downloadedManifest.checksum, releaseTag };
     } catch (error) {
       lastError = error instanceof Error ? error : new Error(String(error));
       if (!isMissingGithubAssetError(error)) throw lastError;

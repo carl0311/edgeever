@@ -1,17 +1,33 @@
 import {
+  EMBEDDED_CANVAS_NODE_TYPE,
+  EMBEDDED_CANVAS_PREVIEW_FILENAME,
+  EMBEDDED_CANVAS_SCENE_FILENAME,
   SUPPORTED_IMAGE_MIME_TYPES,
+  WHITEBOARD_PREVIEW_FILENAME,
+  WHITEBOARD_SCENE_FILENAME,
+  isPdfAttachment,
+  resolvePlayableMediaMimeType,
+  setSvgResourceSecurityHeaders,
   type Resource,
   type ResourceListItem,
   type ResourceStorageSummary,
 } from "@edgeever/shared";
+import { format as formatContentType, parse as parseContentType } from "content-type";
 import { auditStatement } from "./audit";
 import type { AppContext, AuditActor, Bindings } from "./api-context";
 import { AppError } from "./app-error";
 import { createId, isoNow } from "./entity-utils";
 import { sha256Bytes } from "./hash-utils";
+import { assertInstanceUploadAllowed } from "./instance-policy";
 import { resolveObjectStorage } from "./object-storage";
 import { getWorkspaceId } from "./request-auth";
-import type { DatabaseAdapter } from "./storage-contract";
+import {
+  memoNotebookAccessSql,
+  notebookAccessBinds,
+  type NotebookAccess,
+} from "./token-notebook-access";
+import type { ByteRangeResult } from "./byte-range";
+import type { BlobObjectAdapter, DatabaseAdapter } from "./storage-contract";
 
 export const MAX_IMAGE_UPLOAD_BYTES = 100 * 1024 * 1024;
 export const MAX_ATTACHMENT_UPLOAD_BYTES = 1024 * 1024 * 1024;
@@ -103,6 +119,30 @@ export const validateImageUpload = (mimeType: string, size: number) => {
   if (size <= 0 || size > MAX_IMAGE_UPLOAD_BYTES) {
     throw new AppError("upload_too_large", "Image must be between 1 byte and 100 MiB.", 413);
   }
+};
+
+// HTTP field bytes: HTAB, visible ASCII and obs-text, never other controls or DEL.
+const HTTP_FIELD_VALUE_PATTERN = /^[\t\u0020-\u007e\u0080-\u00ff]*$/;
+
+const parseResourceContentType = (value: string) => {
+  if (!HTTP_FIELD_VALUE_PATTERN.test(value)) return null;
+  if (!value.trim()) return { type: "application/octet-stream", header: "application/octet-stream" };
+  try {
+    // A top-level comma ends the first type. Never silently accept the remainder.
+    const parsed = parseContentType(value, { comma: true });
+    if (parsed.index !== value.length) return null;
+    return { type: parsed.type, header: formatContentType(parsed) };
+  } catch {
+    return null;
+  }
+};
+
+export const validateRestoredResourceMimeType = (kind: Resource["kind"], mimeType: string, size: number) => {
+  const parsed = parseResourceContentType(mimeType);
+  if (!parsed) {
+    throw new AppError("unsupported_media_type", "Resource MIME type must contain a single valid media type.", 415);
+  }
+  if (kind === "image" && parsed.type !== "application/octet-stream") validateImageUpload(parsed.type, size);
 };
 
 export const deleteReleasedResourceObjects = async (
@@ -201,11 +241,32 @@ export const listResourcesForMemo = async (
   return rows.results.map(mapResource);
 };
 
-export const listResourcesForMcp = async (
+const INTERNAL_WHITEBOARD_RESOURCE_FILTER = `AND NOT (
+  instr(COALESCE(mc.content_markdown, ''), '<!-- edgeever-whiteboard-v1:') > 0
+  AND COALESCE(r.filename, '') IN (?, ?)
+) AND NOT (
+  instr(COALESCE(mc.content_json, ''), '"${EMBEDDED_CANVAS_NODE_TYPE}"') > 0
+  AND COALESCE(r.filename, '') IN (?, ?)
+)`;
+
+export const listWorkspaceResources = async (
   database: DatabaseAdapter,
   workspaceId: string,
   limit: number,
+  notebookAccess?: NotebookAccess,
 ) => {
+  const accessFilter = notebookAccess?.restricted
+    ? `AND ${memoNotebookAccessSql("m.notebook_id", notebookAccess, "read")}`
+    : "";
+  const accessBinds = notebookAccess?.restricted
+    ? notebookAccessBinds(notebookAccess, "read")
+    : [];
+  const internalResourceBinds = [
+    WHITEBOARD_SCENE_FILENAME,
+    WHITEBOARD_PREVIEW_FILENAME,
+    EMBEDDED_CANVAS_SCENE_FILENAME,
+    EMBEDDED_CANVAS_PREVIEW_FILENAME,
+  ];
   const [rows, stats] = await Promise.all([
     database.prepare(
       `SELECT r.id, r.memo_id, r.original_memo_id, r.bucket_name, r.object_key, r.storage_config_id, r.kind,
@@ -214,19 +275,21 @@ export const listResourcesForMcp = async (
               m.is_deleted AS memo_is_deleted
        FROM resources r
        INNER JOIN memos m ON m.id = r.memo_id
-       WHERE m.workspace_id = ? AND r.is_deleted = 0
+       LEFT JOIN memo_contents mc ON mc.memo_id = m.id
+       WHERE m.workspace_id = ? AND r.is_deleted = 0 ${accessFilter} ${INTERNAL_WHITEBOARD_RESOURCE_FILTER}
        ORDER BY r.created_at DESC
        LIMIT ?`,
-    ).bind(workspaceId, limit).all<ResourceListRow>(),
+    ).bind(workspaceId, ...accessBinds, ...internalResourceBinds, limit).all<ResourceListRow>(),
     database.prepare(
       `SELECT COUNT(*) AS total_count,
-              COALESCE(SUM(byte_size), 0) AS total_bytes,
-              COALESCE(SUM(CASE WHEN kind = 'image' THEN 1 ELSE 0 END), 0) AS image_count,
-              COALESCE(SUM(CASE WHEN kind = 'attachment' THEN 1 ELSE 0 END), 0) AS attachment_count
+              COALESCE(SUM(r.byte_size), 0) AS total_bytes,
+              COALESCE(SUM(CASE WHEN r.kind = 'image' THEN 1 ELSE 0 END), 0) AS image_count,
+              COALESCE(SUM(CASE WHEN r.kind = 'attachment' THEN 1 ELSE 0 END), 0) AS attachment_count
        FROM resources r
        INNER JOIN memos m ON m.id = r.memo_id
-       WHERE m.workspace_id = ? AND r.is_deleted = 0`,
-    ).bind(workspaceId).first<ResourceStatsRow>(),
+       LEFT JOIN memo_contents mc ON mc.memo_id = m.id
+       WHERE m.workspace_id = ? AND r.is_deleted = 0 ${accessFilter} ${INTERNAL_WHITEBOARD_RESOURCE_FILTER}`,
+    ).bind(workspaceId, ...accessBinds, ...internalResourceBinds).first<ResourceStatsRow>(),
   ]);
 
   return {
@@ -234,6 +297,13 @@ export const listResourcesForMcp = async (
     summary: mapResourceStorageSummary(stats),
   };
 };
+
+export const listResourcesForMcp = (
+  database: DatabaseAdapter,
+  workspaceId: string,
+  limit: number,
+  notebookAccess?: NotebookAccess,
+) => listWorkspaceResources(database, workspaceId, limit, notebookAccess);
 
 type ResourceCreateInput = {
   memoId: string;
@@ -335,6 +405,7 @@ export const createImageResource = async (
   input: ResourceCreateInput & { source: "upload" | "mcp" },
 ): Promise<Resource> => {
   validateImageUpload(input.mimeType, input.bytes.byteLength);
+  await assertInstanceUploadAllowed(context.env, input.bytes.byteLength, MAX_IMAGE_UPLOAD_BYTES);
   const processed = prepareImageForStorage(input);
   const extension = inferImageExtension(processed.filename, processed.mimeType);
   return storeResource(context, {
@@ -356,6 +427,7 @@ export const createAttachmentResource = async (
   input: ResourceCreateInput,
 ): Promise<Resource> => {
   validateAttachmentUpload(input.bytes.byteLength);
+  await assertInstanceUploadAllowed(context.env, input.bytes.byteLength, MAX_ATTACHMENT_UPLOAD_BYTES);
   return storeResource(context, {
     ...input,
     kind: "attachment",
@@ -372,6 +444,7 @@ export const replaceResourceContent = async (
     resourceId: string;
     expectedContentHash: string;
     filename: string;
+    preserveFilename?: boolean;
     mimeType: string;
     bytes: Uint8Array;
     actor: AuditActor;
@@ -386,34 +459,46 @@ export const replaceResourceContent = async (
 
   if (current.kind === "image") validateImageUpload(input.mimeType, input.bytes.byteLength);
   else validateAttachmentUpload(input.bytes.byteLength);
+  await assertInstanceUploadAllowed(
+    context.env,
+    input.bytes.byteLength,
+    current.kind === "image" ? MAX_IMAGE_UPLOAD_BYTES : MAX_ATTACHMENT_UPLOAD_BYTES,
+    Math.max(0, input.bytes.byteLength - current.byte_size),
+  );
 
-  const filename = normalizeFilename(input.filename) || current.filename || input.resourceId;
+  const filename = (input.preserveFilename ? current.filename : normalizeFilename(input.filename)) || current.filename || input.resourceId;
   const mimeType = input.mimeType || "application/octet-stream";
   const contentHash = await sha256Bytes(input.bytes);
   if (
     contentHash === current.sha256
-    && filename === current.filename
+    && (input.preserveFilename || filename === current.filename)
     && mimeType === current.mime_type
   ) return mapResource(current);
 
   const source = await resolveObjectStorage(context.env, current.storage_config_id);
-  const nextObjectKey = `${current.object_key}.version-${createId("blob")}`;
-  await source.store.put(nextObjectKey, input.bytes, {
-    httpMetadata: { contentType: mimeType, cacheControl: "private, max-age=3600" },
-    customMetadata: { memoId: current.memo_id, resourceId: current.id, filename },
-  });
-
-  const now = isoNow();
-  let pointerSwapped = false;
+  // Keep the directory, not the previous version suffix: repeated saves must
+  // not grow beyond filesystem/object-store key limits.
+  const objectDirectory = current.object_key.slice(0, current.object_key.lastIndexOf("/") + 1);
+  const nextObjectKey = `${objectDirectory}${current.id}.version-${createId("blob")}`;
+  let candidateMayBeLive = false;
   try {
+    await source.store.put(nextObjectKey, input.bytes, {
+      httpMetadata: { contentType: mimeType, cacheControl: "private, max-age=3600" },
+      customMetadata: { memoId: current.memo_id, resourceId: current.id, filename },
+    });
+    const now = isoNow();
+    // A failed database response does not prove that its write failed. Retain
+    // bytes once the pointer update is submitted unless it is confirmed unused.
+    candidateMayBeLive = true;
     await context.env.storage.db.prepare(
       `UPDATE resources
-       SET object_key = ?, mime_type = ?, filename = ?, byte_size = ?, sha256 = ?, width = NULL, height = NULL, updated_at = ?
+       SET object_key = ?, mime_type = ?, filename = COALESCE(?, filename), byte_size = ?, sha256 = ?, width = NULL, height = NULL, updated_at = ?
        WHERE id = ? AND sha256 = ? AND is_deleted = 0`,
     ).bind(
       nextObjectKey,
       mimeType,
-      filename,
+      // NULL preserves the value held by this UPDATE, not the earlier read.
+      input.preserveFilename ? null : filename,
       input.bytes.byteLength,
       contentHash,
       now,
@@ -423,9 +508,9 @@ export const replaceResourceContent = async (
 
     const updated = await getResourceRow(context.env.storage.db, workspaceId, current.id);
     if (!updated || updated.object_key !== nextObjectKey) {
+      candidateMayBeLive = false;
       throw new AppError("resource_conflict", "The resource changed while it was being saved.", 409);
     }
-    pointerSwapped = true;
 
     await auditStatement(
       context.env.storage.db,
@@ -445,7 +530,7 @@ export const replaceResourceContent = async (
     await source.store.delete(current.object_key).catch(() => undefined);
     return mapResource(updated);
   } catch (error) {
-    if (!pointerSwapped) await source.store.delete(nextObjectKey).catch(() => undefined);
+    if (!candidateMayBeLive) await source.store.delete(nextObjectKey).catch(() => undefined);
     throw error;
   }
 };
@@ -472,3 +557,76 @@ const contentDisposition = (kind: "inline" | "attachment", filename: string | nu
 export const contentDispositionInline = (filename: string | null) => contentDisposition("inline", filename);
 
 export const contentDispositionAttachment = (filename: string | null) => contentDisposition("attachment", filename);
+
+/** One policy for both the browser MIME and the decision to render it inline. */
+export const setResourceContentHeaders = (
+  headers: Headers,
+  resource: Pick<ResourceRow, "kind" | "mime_type" | "filename">,
+) => {
+  const sourceMimeType = resource.mime_type ?? headers.get("Content-Type") ?? "";
+  const parsed = parseResourceContentType(sourceMimeType);
+  let contentType = "application/octet-stream";
+  let inline = false;
+
+  // Invalid legacy metadata must not be rescued into a preview by its filename.
+  if (parsed) {
+    const pdf = isPdfAttachment(resource.mime_type, resource.filename);
+    const media = resolvePlayableMediaMimeType(resource.mime_type ? parsed.type : null, resource.filename);
+    if (pdf) contentType = "application/pdf";
+    else if (media) contentType = resource.mime_type && parsed.type === media ? parsed.header : media;
+    else contentType = parsed.header;
+
+    inline = pdf || Boolean(media)
+      || (resource.kind === "image" && SUPPORTED_IMAGE_MIME_TYPES.has(parsed.type));
+  }
+
+  headers.set("Content-Type", contentType);
+  headers.set("Content-Disposition", inline ? contentDispositionInline(resource.filename) : contentDispositionAttachment(resource.filename));
+  headers.set("X-Content-Type-Options", "nosniff");
+  setSvgResourceSecurityHeaders(headers);
+};
+
+/** Builds a 200 or 206 resource blob response with Content-Length, Range, and validator headers. */
+export const createResourceBlobResponse = (
+  resource: Pick<ResourceRow, "kind" | "mime_type" | "filename" | "byte_size">,
+  object: BlobObjectAdapter,
+  byteRange: ByteRangeResult,
+  options?: {
+    defaultCacheControl?: string;
+    extraHeaders?: Record<string, string>;
+  },
+) => {
+  const headers = new Headers();
+  object.writeHttpMetadata(headers);
+  if (!headers.has("ETag") && object.httpEtag) {
+    headers.set("ETag", object.httpEtag);
+  }
+  if (!headers.has("Last-Modified") && object.uploaded) {
+    headers.set("Last-Modified", object.uploaded.toUTCString());
+  }
+  if (options?.defaultCacheControl && !headers.has("Cache-Control")) {
+    headers.set("Cache-Control", options.defaultCacheControl);
+  }
+  headers.set("Accept-Ranges", "bytes");
+  if (byteRange.kind === "range") {
+    const length = object.range?.length ?? byteRange.range.length;
+    headers.set("Content-Length", String(length));
+    headers.set(
+      "Content-Range",
+      `bytes ${byteRange.range.offset}-${byteRange.range.offset + length - 1}/${resource.byte_size}`,
+    );
+  } else {
+    headers.set("Content-Length", String(resource.byte_size));
+  }
+  setResourceContentHeaders(headers, resource);
+  if (options?.extraHeaders) {
+    for (const [name, value] of Object.entries(options.extraHeaders)) {
+      headers.set(name, value);
+    }
+  }
+  const payload = object.responseBlob instanceof Blob ? object.responseBlob : object.body;
+  return new Response(payload, {
+    headers,
+    status: byteRange.kind === "range" ? 206 : 200,
+  });
+};

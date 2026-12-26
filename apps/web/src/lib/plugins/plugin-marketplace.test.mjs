@@ -48,15 +48,16 @@ describe("bundled plugin marketplace", () => {
     const entry = registry.entries.find((candidate) => candidate.id === "org.edgeever.tasks");
 
     expect(entry).toMatchObject({
+      author: "tianma-if",
       publisher: "edgeever",
       repositoryUrl: "https://github.com/tianma-if/edgeever-tasks",
       distribution: { type: "github", repositoryUrl: "https://github.com/tianma-if/edgeever-tasks" },
       verification: {
-        version: "0.6.4",
+        version: "0.7.0",
         checksums: {
-          manifestJson: "c9da5505296f94d53db44a7301a5dfddd4081b12774f42199b0c5f96271e47cb",
-          mainJs: "c668ebd87e807e864d01dc879f3486b8c2d90b0fa4a004e7e9935d41360a74c3",
-          stylesCss: "1c307ac17bd4680c534007adaee1d2f3a4b1d6f36ee8585c291d65ebf94b9b03",
+          manifestJson: "ec925fc673fee6b9ba4bab99ead25992b347a44c77fe310142f5421b69ca3a40",
+          mainJs: "1c7bd210aca07a328773029dd8dda734e0a0785e1b871105f2b0d0e20c8f93f1",
+          stylesCss: "61a3327462528e577d0c47b685ac0c237e6d214b7514d24c2f0a65f60cd95199",
         },
       },
     });
@@ -67,6 +68,7 @@ describe("bundled plugin marketplace", () => {
     const entry = registry.entries.find((candidate) => candidate.id === "org.edgeever.plugins.ai-rss");
 
     expect(entry).toMatchObject({
+      author: "tianma-if",
       publisher: "edgeever",
       repositoryUrl: "https://github.com/tianma-if/edgeever-ai-rss",
       distribution: { type: "github", repositoryUrl: "https://github.com/tianma-if/edgeever-ai-rss" },
@@ -76,6 +78,26 @@ describe("bundled plugin marketplace", () => {
           manifestJson: "1cb1f4eb347cf9f566d5f888ecacda349ef112c80d03d4d848d2f19df079d6b2",
           mainJs: "208153aac4648943e94370a664abbd83a284bdeb96c3cefade85d26cfe64a7f8",
           stylesCss: "05cd135a1fe70c3f38d34850a2e9abf6b0c0530b09477960036f567375b2082e",
+        },
+      },
+    });
+  });
+
+  test("pins the official AI Memory release and all distributed assets", async () => {
+    const registry = parseMarketplaceRegistry(await Bun.file(new URL("../../../public/extensions/registry.json", import.meta.url)).json());
+    const entry = registry.entries.find((candidate) => candidate.id === "org.edgeever.plugins.ai-memory");
+
+    expect(entry).toMatchObject({
+      author: "tianma-if",
+      publisher: "edgeever",
+      repositoryUrl: "https://github.com/tianma-if/edgeever-ai-memory",
+      distribution: { type: "github", repositoryUrl: "https://github.com/tianma-if/edgeever-ai-memory" },
+      verification: {
+        version: "0.2.4",
+        checksums: {
+          manifestJson: "712e05129abf7539b7d0321cf52490be02d7030b31cada005bc6f838e46c692a",
+          mainJs: "ed1af49f9fed2c79c20658679e868086b94038ed90452c9012a784e722a1c327",
+          stylesCss: "557d2a35c41b5ffb9dcd92e57efb8609f4c4d0c7b489c98c18e6d3b421af14a2",
         },
       },
     });
@@ -105,6 +127,7 @@ describe("bundled plugin marketplace", () => {
       apiVersion: "2",
       settingsUi: "host",
       description: "Live release description",
+      author: "tianma-if",
       locales: {
         "zh-CN": { description: "实时发行版中文说明" },
         ja: { description: "ライブリリースの日本語説明" },
@@ -149,6 +172,7 @@ describe("bundled plugin marketplace", () => {
     });
     expect(resolved.entries[0]).toMatchObject({
       description: "Live release description",
+      author: "tianma-if",
       locales: {
         "zh-CN": { description: "实时发行版中文说明" },
         ja: { description: "ライブリリースの日本語説明" },
@@ -201,6 +225,7 @@ describe("bundled plugin marketplace", () => {
     expect(resolved.entries[0].verification).toEqual({ version: "0.5.5", checksums });
     expect(resolved.entries[0]).toMatchObject({
       description: "Live release description",
+      author: "EdgeEver",
       locales: { ja: { description: "ライブリリースの日本語説明" } },
     });
     expect(calls).toHaveLength(1);
@@ -231,4 +256,20 @@ describe("bundled plugin marketplace", () => {
     expect(resolved.entries[0]).toEqual(registry.entries[0]);
     expect(resolved.resolutionErrors[registry.entries[0].id]).toContain("503");
   });
+});
+
+test("shares marketplace resolution for concurrent consumers but bypasses it for explicit refresh", async () => {
+  const { loadResolvedPluginMarketplace } = await import("./plugin-marketplace.ts");
+  let calls = 0;
+  const request = async () => {
+    calls++;
+    return Response.json({ registryVersion: "1", updatedAt: "2026-11-19T00:00:00.000Z", entries: [] });
+  };
+  const results = await Promise.all(Array.from({ length: 20 }, () => loadResolvedPluginMarketplace("/registry-a.json", request)));
+  expect(calls).toBe(1);
+  expect(results.every(result => result === results[0])).toBe(true);
+  await loadResolvedPluginMarketplace("/registry-a.json", request, undefined, true);
+  expect(calls).toBe(2);
+  await loadResolvedPluginMarketplace("/registry-b.json", request);
+  expect(calls).toBe(3);
 });

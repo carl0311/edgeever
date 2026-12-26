@@ -1,17 +1,21 @@
 import AsyncStorage from "@react-native-async-storage/async-storage";
-import { ApiRequestError, type createEdgeEverClient } from "@edgeever/client";
+import { ApiRequestError, type createMobileEdgeEverClient } from "@edgeever/client/mobile";
 import {
   createEmptySyncQueueSummary,
   createEmptySyncRunResult,
+  createExcerpt,
+  docToText,
   formatLocalDraftClipboardText,
   getNextSyncQueueRetryDelay,
   getSyncRetryAt,
   isMemoSyncBaseCurrent,
+  markdownToDoc,
   summarizeSyncQueue,
   type MemoDetail,
   type SyncQueueSummary,
   type SyncRunResult,
-} from "@edgeever/shared";
+  type TiptapDoc,
+} from "@edgeever/shared/mobile-native";
 import { readMobileMemoDraft } from "./mobile-drafts";
 
 const LEGACY_SYNC_QUEUE_KEY = "edgeever.mobile.syncQueue.v1";
@@ -22,6 +26,7 @@ export type MobileMemoUpdateSyncPayload = {
   expectedRevision: number;
   expectedContentHash: string;
   title: string;
+  contentJson?: TiptapDoc;
   contentMarkdown: string;
   notebookId: string;
   tags: string[];
@@ -30,6 +35,7 @@ export type MobileMemoUpdateSyncPayload = {
 export type MobileMemoCreateSyncPayload = {
   memoId: string;
   title: string;
+  contentJson?: TiptapDoc;
   contentMarkdown: string;
   notebookId: string;
   tags: string[];
@@ -105,6 +111,7 @@ export const queueMobileMemoUpdate = async (scope: string, payload: MobileMemoUp
         payload: {
           ...pendingCreate.payload,
           title: payload.title,
+          ...(payload.contentJson !== undefined ? { contentJson: payload.contentJson } : {}),
           contentMarkdown: payload.contentMarkdown,
           notebookId: payload.notebookId,
           tags: payload.tags,
@@ -244,7 +251,7 @@ export const cancelMobileMemoQueueItems = async (scope: string, memoId: string) 
  * authoritative cloud memo so the UI can rehydrate cleanly.
  */
 export const discardMobileMemoConflict = async (
-  client: ReturnType<typeof createEdgeEverClient>,
+  client: ReturnType<typeof createMobileEdgeEverClient>,
   scope: string,
   memoId: string,
 ) => {
@@ -296,7 +303,7 @@ export const getMobileConflictDraftClipboardText = async (scope: string, memoId:
 };
 
 export const syncMobileQueuedChanges = async (
-  client: ReturnType<typeof createEdgeEverClient>,
+  client: ReturnType<typeof createMobileEdgeEverClient>,
   scope: string,
   options: {
     force?: boolean;
@@ -329,9 +336,9 @@ export const syncMobileQueuedChanges = async (
       if (removed) {
         await options.onSynced?.(memo, item);
       } else if (item.kind === "memo.create") {
-        const promoted = await promoteQueuedMemoCreate(scope, item.id, itemVersion, memo);
-        if (promoted) {
-          await options.onSynced?.(memo, item);
+        const promotedMemo = await promoteQueuedMemoCreate(scope, item.id, itemVersion, memo);
+        if (promotedMemo) {
+          await options.onSynced?.(promotedMemo, item);
         } else {
           // User cancelled the offline create while it was in flight. The local
           // row is already gone; soft-delete the remote orphan so it does not
@@ -382,11 +389,12 @@ export const shouldQueueMobileMemoSaveError = (error: unknown) => {
     || message.includes("timeout");
 };
 
-const syncMobileQueueItem = async (client: ReturnType<typeof createEdgeEverClient>, item: MobileSyncQueueItem) => {
+const syncMobileQueueItem = async (client: ReturnType<typeof createMobileEdgeEverClient>, item: MobileSyncQueueItem) => {
   if (item.kind === "memo.create") {
     const response = await client.createMemo({
       notebookId: item.payload.notebookId,
       title: item.payload.title,
+      ...(item.payload.contentJson !== undefined ? { contentJson: item.payload.contentJson } : {}),
       contentMarkdown: item.payload.contentMarkdown,
       tags: item.payload.tags,
       createdAt: item.payload.createdAt,
@@ -409,6 +417,7 @@ const syncMobileQueueItem = async (client: ReturnType<typeof createEdgeEverClien
     expectedContentHash: item.payload.expectedContentHash,
     editSessionId: editSession.id,
     title: item.payload.title,
+    ...(item.payload.contentJson !== undefined ? { contentJson: item.payload.contentJson } : {}),
     contentMarkdown: item.payload.contentMarkdown,
     notebookId: item.payload.notebookId,
     tags: item.payload.tags,
@@ -503,15 +512,29 @@ const promoteQueuedMemoCreate = async (
   id: string,
   syncedVersion: number,
   memo: MemoDetail
-): Promise<boolean> => {
-  let promoted = false;
+): Promise<MemoDetail | null> => {
+  let promotedMemo: MemoDetail | null = null;
   await mutateMobileSyncQueue(scope, (items) => {
     const current = items.find((item) => item.id === id);
     if (!current || current.kind !== "memo.create" || current.version <= syncedVersion) {
       return items;
     }
-    promoted = true;
     const now = new Date().toISOString();
+    const contentJson = current.payload.contentJson ?? markdownToDoc(current.payload.contentMarkdown);
+    const contentText = docToText(contentJson);
+    // Preserve newer local edits on the remapped mirror row while keeping the
+    // server's authoritative id, revision, and contentHash for the follow-up update.
+    promotedMemo = {
+      ...memo,
+      notebookId: current.payload.notebookId,
+      title: current.payload.title,
+      contentMarkdown: current.payload.contentMarkdown,
+      contentJson,
+      contentText,
+      excerpt: createExcerpt(contentText),
+      tags: current.payload.tags,
+      updatedAt: current.updatedAt || now,
+    };
     const promotedItem: MobileMemoUpdateSyncQueueItem = {
       id: getMobileMemoUpdateQueueId(memo.id),
       kind: "memo.update",
@@ -522,6 +545,7 @@ const promoteQueuedMemoCreate = async (
         expectedRevision: memo.revision,
         expectedContentHash: memo.contentHash,
         title: current.payload.title,
+        contentJson,
         contentMarkdown: current.payload.contentMarkdown,
         notebookId: current.payload.notebookId,
         tags: current.payload.tags,
@@ -535,7 +559,7 @@ const promoteQueuedMemoCreate = async (
     };
     return [promotedItem, ...items.filter((item) => item.id !== id && item.id !== promotedItem.id)];
   });
-  return promoted;
+  return promotedMemo;
 };
 
 const mutateMobileSyncQueue = async (scope: string, mutate: (items: MobileSyncQueueItem[]) => MobileSyncQueueItem[]) => {

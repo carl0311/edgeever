@@ -1,50 +1,23 @@
-import { requestPosterRender, readPosterRenderJob, posterRenderJob } from "./poster-render-service";
-import { applyPosterEdits, compilePosterMemo, posterCapabilities } from "./mcp-poster-tools";
-import { resolveObjectStorage } from "./object-storage";
-import { hasPosterDocumentMarker, parsePosterDocument, serializePosterDocument } from "@edgeever/shared";
+import { CONNECTOR_MCP_TOOL_NAMES, callConnectorMcpTool } from "./mcp-connector-tools";
+import { scheduleSearchBackfillFromContext } from "./memo-search-index";
+import { hasPosterDocumentMarker, hasWhiteboardDocumentMarker } from "@edgeever/shared";
 import {
-  AiPromptTemplateCreateSchema,
-  AiPromptTemplateUpdateSchema,
-  TemplateCreateSchema,
-  TemplateUpdateSchema,
-  compileInfographicNote,
-  DIAGRAM_DEFAULT_THEME,
-  docToText,
-  hasInfographicDocumentMarker,
-  INFOGRAPHIC_SCHEMA_VERSION,
-  infographicFallbackMarkdown,
-  infographicSyntaxTemplate,
-  markdownToDoc,
-  addTableRecord,
-  createTableId,
   getTableSummary,
-  TABLE_FIELD_LIMIT,
-  TABLE_RECORD_LIMIT,
-  TABLE_SCHEMA_VERSION,
+  hasDiagramDocumentMarker,
+  hasInfographicDocumentMarker,
   hasTableDocumentMarker,
+  infographicSyntaxTemplate,
   parseDiagramDocument,
   parseInfographicDocument,
   parseTableDocument,
-  removeTableRecord,
-  serializeDiagramDocument,
-  serializeInfographicDocument,
-  serializeTableDocument,
-  stripInfographicDocumentMarker,
-  tableFallbackMarkdown,
-  updateTableCell,
   type MemoDetail,
   type MemoSummary,
-  type MemoUpdateInput,
-  type TableDocument,
 } from "@edgeever/shared";
-import { audit, auditStatement } from "./audit";
 import type { AppContext, AuditActor, AuthContext, Bindings } from "./api-context";
 import { AppError } from "./app-error";
 import { isDemoModeEnabled } from "./demo-mode";
-import { createId, isoNow } from "./entity-utils";
 import {
   decodeBase64Data,
-  encodeBase64Data,
   escapeMarkdownImageAlt,
   escapeMarkdownLinkLabel,
   getOptionalString,
@@ -52,26 +25,23 @@ import {
   getRequiredString,
   getRequiredStringArray,
 } from "./mcp-json-rpc";
+import { memoWithoutTablePayload } from "./mcp-table-tools";
+import { diagramSemanticGraph, memoWithoutDiagramPayload } from "./mcp-diagram-tools";
+import { callTableMcpTool, TABLE_MCP_TOOL_NAMES } from "./mcp-table-tool-handlers";
 import {
-  applyTableSchemaOperations,
-  ensureUniqueTableFieldName,
-  memoWithoutTablePayload,
-  requiredTableRevision,
-  tableCellPatch,
-  tableFieldInput,
-  tableSchemaImpact,
-} from "./mcp-table-tools";
+  callVisualMcpTool,
+  memoWithoutInfographicPayload,
+  VISUAL_MCP_TOOL_NAMES,
+} from "./mcp-visual-tool-handlers";
 import {
-  applyDiagramOperations,
-  diagramSemanticGraph,
-  memoWithoutDiagramPayload,
-  parseDiagramMemoIr,
-} from "./mcp-diagram-tools";
+  callWorkspaceResourceMcpTool,
+  WORKSPACE_RESOURCE_MCP_TOOL_NAMES,
+} from "./mcp-workspace-tool-handlers";
 import {
-    getMemoRevisionRow as getMemoRevisionRowService,
-    listMemoRevisions as listMemoRevisionsService,
-    mapMemoRevision as mapMemoRevisionService,
-    restoreMemoRevision as restoreMemoRevisionService,
+  getMemoRevisionRow as getMemoRevisionRowService,
+  listMemoRevisions as listMemoRevisionsService,
+  mapMemoRevision as mapMemoRevisionService,
+  restoreMemoRevision as restoreMemoRevisionService,
   type MemoRevisionSourceRow,
 } from "./memo-revision-service";
 import {
@@ -84,45 +54,39 @@ import {
   updateNotebookRecord,
 } from "./notebook-service";
 import {
-    createAttachmentResource,
-    createImageResource,
-    getResourceRow,
-    mapResource,
-    inferImageExtension,
-    listResourcesForMcp,
-    listResourcesForMemo,
-    normalizeFilename,
-  } from "./resource-service";
+  createAttachmentResource,
+  createImageResource,
+  inferImageExtension,
+  listResourcesForMcp,
+  listResourcesForMemo,
+  normalizeFilename,
+} from "./resource-service";
 import { assertScope, getActorLabel, getAuditActor } from "./request-auth";
-import { restoreMissingDefaultAiPrompts } from "./ai-prompt-seed";
 import {
-  getAiPromptTemplateRow,
-  listAiPromptTemplates,
-  mapAiPromptTemplateRow,
-} from "./ai-prompt-service";
-import { getMemoTemplate, listMemoTemplates } from "./template-routes";
+  assertMemoNotebookWriteAccess,
+  assertNotebookAccess,
+  resolveNotebookAccess,
+  type NotebookAccess,
+} from "./token-notebook-access";
+import {
+  createPendingResourceUpload,
+  parseResourceIds,
+  preparePendingResourceBinding,
+} from "./pending-resource-service";
+import { createResourceDownloadUrl } from "./resource-download-service";
+import { readWorkspaceResource } from "./resource-read-service";
 import {
   listTagSummaries,
   previewTagRename,
   updateTagAcrossMemos,
   updateTagsForMemos,
 } from "./tag-service";
-  import type { DatabaseAdapter } from "./storage-contract";
-  import { getWorkspaceStats } from "./workspace-stats-service";
-
-type MemoUpdateResult =
-  | { memo: MemoDetail; error?: never; message?: never; status?: never; details?: never }
-  | { error: string; message: string; status?: number; details?: Record<string, unknown> };
+import type { DatabaseAdapter } from "./storage-contract";
+import { getWorkspaceStats } from "./workspace-stats-service";
 
 export type McpToolDependencies = {
   clampNumber: (value: number, min: number, max: number) => number;
-  createMemoRecord: (
-    database: DatabaseAdapter,
-    workspaceId: string,
-    input: { notebookId: string; title?: string; contentJson?: unknown; contentMarkdown?: string; tags?: string[]; createdAt?: string; updatedAt?: string },
-    actor: AuditActor,
-    actorLabel: string,
-  ) => Promise<MemoDetail>;
+  createMemoRecord: typeof import("./memo-service").createMemoRecord;
   deleteMemosRecord: (
     environment: Bindings,
     workspaceId: string,
@@ -142,6 +106,9 @@ export type McpToolDependencies = {
     workspaceId: string,
     memoId: string,
   ) => Promise<MemoRevisionSourceRow | null>;
+  getSharedMemoWriteState: typeof import("./memo-service").getSharedMemoWriteState;
+  getTableMemoSource: typeof import("./memo-service").getTableMemoSource;
+  readPageRow: typeof import("./memo-service").readPageRow;
   getMemosForBulkAction: (
     database: DatabaseAdapter,
     workspaceId: string,
@@ -158,20 +125,10 @@ export type McpToolDependencies = {
       dryRun: boolean;
       actor: AuditActor;
       actorLabel: string;
+      notebookAccess?: NotebookAccess;
     },
   ) => Promise<unknown>;
-  listMemosForMcp: (
-    database: DatabaseAdapter,
-    options: {
-      workspaceId: string;
-      notebookId?: string | null;
-      limit: number;
-      offset: number;
-      includeContent: boolean;
-      includeDeleted: boolean;
-      poster?: boolean | null;
-    },
-  ) => Promise<unknown>;
+  listMemosForMcp: typeof import("./memo-service").listMemosForMcp;
   mergeMemosRecord: (
     database: DatabaseAdapter,
     workspaceId: string,
@@ -193,47 +150,8 @@ export type McpToolDependencies = {
     memoIds: string[],
     actor: AuditActor,
   ) => Promise<number>;
-  searchMemoSummaries: (
-    database: DatabaseAdapter,
-    options: {
-      workspaceId: string;
-      query?: string | null;
-      notebookId?: string | null;
-      tags?: string[];
-      createdAfter?: string | null;
-      createdBefore?: string | null;
-      updatedAfter?: string | null;
-      updatedBefore?: string | null;
-      isPinned?: boolean | null;
-      hasResources?: boolean | null;
-      poster?: boolean | null;
-      limit: number;
-    },
-  ) => Promise<MemoSummary[]>;
-  updateMemoRecord: (
-    database: DatabaseAdapter,
-    workspaceId: string,
-    memoId: string,
-    input: MemoUpdateInput,
-    actor: AuditActor,
-    actorLabel: string,
-    requireEditSession?: boolean,
-  ) => Promise<MemoUpdateResult>;
-};
-
-type McpInputSchema<T> = {
-  safeParse: (input: unknown) =>
-    | { success: true; data: T }
-    | { success: false; error: { issues: Array<{ path: PropertyKey[]; message: string }> } };
-};
-
-const parseMcpInput = <T>(schema: McpInputSchema<T>, input: unknown): T => {
-  const result = schema.safeParse(input);
-  if (result.success) return result.data;
-  const message = result.error.issues
-    .map((issue) => `${issue.path.join(".") || "arguments"}: ${issue.message}`)
-    .join("; ");
-  throw new AppError("invalid_params", message, 400);
+  searchMemoSummaries: typeof import("./memo-service").searchMemoSummaries;
+  updateMemoRecord: typeof import("./memo-service").updateMemoRecord;
 };
 
 const assertMcpMutationAllowed = (environment: Bindings) => {
@@ -242,10 +160,41 @@ const assertMcpMutationAllowed = (environment: Bindings) => {
   }
 };
 
-const memoWithoutInfographicPayload = (memo: MemoDetail) => {
-  const contentMarkdown = stripInfographicDocumentMarker(memo.contentMarkdown);
-  const contentJson = markdownToDoc(contentMarkdown);
-  return { ...memo, contentMarkdown, contentJson, contentText: docToText(contentJson) };
+const includeAllMemoFormats = (format: unknown) => {
+  if (format !== undefined && format !== "all") {
+    throw new AppError("invalid_params", 'format must be "all" when provided.', 400);
+  }
+  return format === "all";
+};
+
+const projectMcpMemo = (memo: MemoSummary | MemoDetail) => {
+  if (!("contentMarkdown" in memo) || memo.poster || memo.whiteboard
+    || hasDiagramDocumentMarker(memo.contentMarkdown)
+    || hasTableDocumentMarker(memo.contentMarkdown)
+    || hasInfographicDocumentMarker(memo.contentMarkdown)
+    || hasWhiteboardDocumentMarker(memo.contentMarkdown)) {
+    return memo;
+  }
+  const { contentJson, contentText, ...markdownMemo } = memo;
+  return markdownMemo;
+};
+
+/**
+ * The memo batch rolls back when a pending resource was bound or cleaned up by
+ * another call after it was checked. Report that instead of a storage error.
+ */
+const withBindingConflict = async <T>(binding: boolean, run: () => Promise<T>): Promise<T> => {
+  try {
+    return await run();
+  } catch (error) {
+    if (!binding || error instanceof AppError) throw error;
+    console.error("EdgeEver pending resource binding failed", error);
+    throw new AppError(
+      "pending_resource_conflict",
+      "No changes were made: a resource could not be bound because another call bound it or it expired. Check the resource ids and try again.",
+      409,
+    );
+  }
 };
 
 export const callMcpTool = async (
@@ -254,6 +203,7 @@ export const callMcpTool = async (
   name: string,
   args: Record<string, unknown>,
   dependencies: McpToolDependencies,
+  options?: { includeAudio?: boolean },
 ) => {
   const {
     clampNumber,
@@ -272,16 +222,76 @@ export const callMcpTool = async (
     updateMemoRecord,
   } = dependencies;
 
+  // Per-notebook grants resolve once per request; unrestricted requests return
+  // immediately without extra database reads.
+  const notebookAccess: NotebookAccess = auth.kind === "agent"
+    ? await resolveNotebookAccess(c.env.storage.db, auth.workspaceId, auth.notebookAccess, auth.notebookAccessLevel)
+    : { restricted: false, readableNotebookIds: [], writableNotebookIds: [], defaultWrite: true };
+
+  const assertMemoAccess = (memo: { notebookId: string }, kind: "read" | "write", action: string) => {
+    assertNotebookAccess(notebookAccess, kind, memo.notebookId, action);
+  };
+
+  // Note templates and AI instructions are workspace-level resources with no
+  // notebook owner, so a notebook-restricted token must not read or manage
+  // them at all.
+  const assertWorkspaceResourcesAllowed = (resource: string) => {
+    if (notebookAccess.restricted) {
+      throw new AppError(
+        "notebook_access_denied",
+        `This API token is restricted to specific notebooks and cannot access ${resource}. Update the token's notebook access in EdgeEver settings.`,
+        403,
+      );
+    }
+  };
+
+  const assertBulkMemoAccess = (memoIds: string[], deletedState: 0 | 1, action: string) =>
+    assertMemoNotebookWriteAccess(c.env.storage.db, auth.workspaceId, memoIds, notebookAccess, action, deletedState);
+
+  if (CONNECTOR_MCP_TOOL_NAMES.has(name)) {
+    return callConnectorMcpTool(c, auth, name, args, {
+      assertWorkspaceResourcesAllowed,
+      assertMcpMutationAllowed,
+    });
+  }
+  if (TABLE_MCP_TOOL_NAMES.has(name)) {
+    return callTableMcpTool(c, auth, name, args, {
+      notebookAccess,
+      assertMemoAccess,
+      includeAllMemoFormats,
+      projectMcpMemo,
+      dependencies,
+    });
+  }
+  if (VISUAL_MCP_TOOL_NAMES.has(name)) {
+    return callVisualMcpTool(c, auth, name, args, {
+      notebookAccess,
+      assertMemoAccess,
+      dependencies,
+    });
+  }
+  if (WORKSPACE_RESOURCE_MCP_TOOL_NAMES.has(name)) {
+    return callWorkspaceResourceMcpTool(c, auth, name, args, {
+      notebookAccess,
+      assertMemoAccess,
+      assertWorkspaceResourcesAllowed,
+      assertMcpMutationAllowed,
+      dependencies,
+    });
+  }
+
   switch (name) {
     case "get_current_user": {
       return await getCurrentWorkspaceIdentity(c.env.storage.db, auth);
     }
     case "search_memos": {
       assertScope(auth, "read:memos");
+      const query = getOptionalString(args.query);
+      if (query?.trim()) scheduleSearchBackfillFromContext(c);
       return {
         memos: await searchMemoSummaries(c.env.storage.db, {
           workspaceId: auth.workspaceId,
-          query: getOptionalString(args.query),
+          query,
           notebookId: getOptionalString(args.notebookId),
           tags: getOptionalStringArray(args.tags),
           createdAfter: getOptionalString(args.createdAfter),
@@ -292,29 +302,38 @@ export const callMcpTool = async (
           poster: typeof args.poster === "boolean" ? args.poster : null,
           hasResources: typeof args.hasResources === "boolean" ? args.hasResources : null,
           limit: clampNumber(Number(args.limit ?? 20), 1, 50),
+          notebookAccess,
         }),
       };
     }
     case "list_memos": {
       assertScope(auth, "read:memos");
-      return await listMemosForMcp(c.env.storage.db, {
+      const includeAllFormats = includeAllMemoFormats(args.format);
+      const includeContent = args.includeContent === true;
+      const page = await listMemosForMcp(c.env.storage.db, {
         workspaceId: auth.workspaceId,
         notebookId: getOptionalString(args.notebookId),
         limit: clampNumber(Number(args.limit ?? 50), 1, 100),
         offset: clampNumber(Number(args.offset ?? 0), 0, 100_000),
-        includeContent: args.includeContent === true,
+        includeContent,
         includeDeleted: args.includeDeleted === true,
         poster: typeof args.poster === "boolean" ? args.poster : null,
+        notebookAccess,
       });
+      return includeContent && !includeAllFormats
+        ? { ...page, memos: page.memos.map(projectMcpMemo) }
+        : page;
     }
     case "get_memo": {
       assertScope(auth, "read:memos");
+      const includeAllFormats = includeAllMemoFormats(args.format);
       const memoId = getRequiredString(args.memoId, "memoId");
       const memo = await getMemoDetail(c.env.storage.db, auth.workspaceId, memoId, args.includeDeleted === true);
 
       if (!memo) {
         throw new Error("Memo not found");
       }
+      assertMemoAccess(memo, "read", "read this memo");
 
       const diagram = parseDiagramDocument(memo.contentMarkdown);
       if (diagram) return { memo: memoWithoutDiagramPayload(memo), diagram: diagramSemanticGraph(diagram) };
@@ -327,335 +346,48 @@ export const callMcpTool = async (
           infographic: { template: infographicSyntaxTemplate(infographic.syntax) },
         };
       }
-      return { memo };
-    }
-    case "get_table_records": {
-      assertScope(auth, "read:memos");
-      const memoId = getRequiredString(args.memoId, "memoId");
-      const memo = await getMemoDetail(c.env.storage.db, auth.workspaceId, memoId);
-      if (!memo) throw new AppError("not_found", "Memo not found", 404);
-      const document = parseTableDocument(memo.contentMarkdown);
-      if (!document) throw new AppError("not_table", "Memo is not a structured table", 400);
-      const recordId = getOptionalString(args.recordId);
-      const offset = clampNumber(Number(args.offset ?? 0), 0, document.records.length);
-      const limit = clampNumber(Number(args.limit ?? 50), 1, 100);
-      const record = recordId ? document.records.find((item) => item.id === recordId) : undefined;
-      if (recordId && !record) throw new AppError("not_found", "Table record not found", 404);
-      return {
-        memoId,
-        revision: memo.revision,
-        fields: document.fields,
-        records: record ? [record] : document.records.slice(offset, offset + limit),
-        totalRecords: document.records.length,
-        ...(recordId ? {} : { offset, limit }),
-      };
-    }
-    case "create_table_memo": {
-      assertScope(auth, "write:memos");
-      const notebookId = getRequiredString(args.notebookId, "notebookId");
-      const title = getRequiredString(args.title, "title");
-      if (title.length > 160) throw new AppError("invalid_params", "title must have at most 160 characters", 400);
-      if (!Array.isArray(args.fields) || args.fields.length < 1 || args.fields.length > TABLE_FIELD_LIMIT) {
-        throw new AppError("invalid_params", `fields must include 1–${TABLE_FIELD_LIMIT} fields`, 400);
-      }
-      const document: TableDocument = { schemaVersion: TABLE_SCHEMA_VERSION, fields: [], records: [], view: { filters: [], sort: null } };
-      for (const value of args.fields) {
-        const field = tableFieldInput(value);
-        ensureUniqueTableFieldName(document, field.name);
-        document.fields.push(field);
-      }
-      const memo = await createMemoRecord(c.env.storage.db, auth.workspaceId, {
-        notebookId,
-        title,
-        contentMarkdown: serializeTableDocument(document),
-        contentJson: markdownToDoc(tableFallbackMarkdown(document)),
-        tags: getOptionalStringArray(args.tags),
-      }, getAuditActor(c), getActorLabel(c));
-      return { memo: memoWithoutTablePayload(memo), fields: document.fields, revision: memo.revision };
-    }
-    case "update_table_schema": {
-      assertScope(auth, "write:memos");
-      const memoId = getRequiredString(args.memoId, "memoId");
-      const expectedRevision = requiredTableRevision(args.expectedRevision);
-      const memo = await getMemoDetail(c.env.storage.db, auth.workspaceId, memoId);
-      if (!memo) throw new AppError("not_found", "Memo not found", 404);
-      const document = parseTableDocument(memo.contentMarkdown);
-      if (!document) throw new AppError("not_table", "Memo is not a structured table", 400);
-      if (memo.revision !== expectedRevision) {
-        throw new AppError("revision_conflict", "Table changed since it was read. Read it again before writing.", 409);
-      }
-      const next = applyTableSchemaOperations(document, args.operations);
-      const impact = tableSchemaImpact(document, next);
-      if (args.dryRun === true) {
-        const oldIds = new Set(document.fields.map((field) => field.id));
-        return {
-          dryRun: true,
-          memoId,
-          revision: memo.revision,
-          fields: next.fields.map((field) => ({ ...field, id: oldIds.has(field.id) ? field.id : null })),
-          ...impact,
-        };
-      }
-      if (impact.changedCellCount > 0 && args.allowDataChanges !== true) {
-        throw new AppError("table_data_changes_required", `${impact.changedCellCount} existing cell values would change. Preview with dryRun, then pass allowDataChanges=true.`, 409);
-      }
-      const result = await updateMemoRecord(c.env.storage.db, auth.workspaceId, memoId, {
-        expectedRevision,
-        contentMarkdown: serializeTableDocument(next),
-        contentJson: markdownToDoc(tableFallbackMarkdown(next)),
-        tags: memo.tags,
-      }, getAuditActor(c), getActorLabel(c));
-      if (!("memo" in result)) throw new AppError(result.error, result.message, result.status ?? 409);
-      return { memoId, revision: result.memo.revision, fields: next.fields, ...impact };
-    }
-    case "add_table_record":
-    case "update_table_record":
-    case "delete_table_record": {
-      assertScope(auth, "write:memos");
-      const memoId = getRequiredString(args.memoId, "memoId");
-      const expectedRevision = requiredTableRevision(args.expectedRevision);
-      const memo = await getMemoDetail(c.env.storage.db, auth.workspaceId, memoId);
-      if (!memo) throw new AppError("not_found", "Memo not found", 404);
-      const document = parseTableDocument(memo.contentMarkdown);
-      if (!document) throw new AppError("not_table", "Memo is not a structured table", 400);
-      if (memo.revision !== expectedRevision) {
-        throw new AppError("revision_conflict", "Table changed since it was read. Read it again before writing.", 409);
-      }
-      let next = document;
-      let recordId: string;
-      if (name === "add_table_record") {
-        if (document.records.length >= TABLE_RECORD_LIMIT) throw new AppError("table_record_limit", "Table record limit reached", 409);
-        const cells = await tableCellPatch(c.env.storage.db, memoId, document, args.cells, true);
-        recordId = createTableId("rec");
-        next = addTableRecord(document, recordId);
-        for (const [fieldId, value] of Object.entries(cells)) next = updateTableCell(next, recordId, fieldId, value);
-      } else {
-        recordId = getRequiredString(args.recordId, "recordId");
-        if (!document.records.some((record) => record.id === recordId)) {
-          throw new AppError("not_found", "Table record not found", 404);
-        }
-        if (name === "update_table_record") {
-          const cells = await tableCellPatch(c.env.storage.db, memoId, document, args.cells, false);
-          for (const [fieldId, value] of Object.entries(cells)) next = updateTableCell(next, recordId, fieldId, value);
-        } else {
-          next = removeTableRecord(document, recordId);
-        }
-      }
-      const result = await updateMemoRecord(c.env.storage.db, auth.workspaceId, memoId, {
-        expectedRevision,
-        contentMarkdown: serializeTableDocument(next),
-        contentJson: markdownToDoc(tableFallbackMarkdown(next)),
-        tags: memo.tags,
-      }, getAuditActor(c), getActorLabel(c));
-      if (!("memo" in result)) throw new AppError(result.error, result.message, result.status ?? 409);
-      return {
-        memoId,
-        revision: result.memo.revision,
-        recordId,
-        ...(name === "delete_table_record" ? { deleted: true } : { record: next.records.find((item) => item.id === recordId) }),
-      };
+      return { memo: includeAllFormats ? memo : projectMcpMemo(memo) };
     }
     case "create_memo": {
       assertScope(auth, "write:memos");
+      const includeAllFormats = includeAllMemoFormats(args.format);
       const notebookId = getRequiredString(args.notebookId, "notebookId");
+      assertNotebookAccess(notebookAccess, "write", notebookId, "create a memo");
       const actor = getAuditActor(c);
       const actorLabel = getActorLabel(c);
-      const memo = await createMemoRecord(c.env.storage.db, auth.workspaceId, {
+      const resourceIds = parseResourceIds(args.resourceIds) ?? [];
+      const bind = await preparePendingResourceBinding(c.env.storage.db, auth, resourceIds, actor);
+      const memo = await withBindingConflict(Boolean(bind), () => createMemoRecord(c.env.storage.db, auth.workspaceId, {
         notebookId,
         title: getOptionalString(args.title) ?? undefined,
         contentMarkdown: getOptionalString(args.contentMarkdown) ?? "",
         tags: getOptionalStringArray(args.tags),
         createdAt: getOptionalString(args.createdAt) ?? undefined,
         updatedAt: getOptionalString(args.updatedAt) ?? undefined,
-      }, actor, actorLabel);
-
-      return { memo };
-    }
-    case "create_infographic_memo": {
-      assertScope(auth, "write:memos");
-      const notebookId = getRequiredString(args.notebookId, "notebookId");
-      const template = getRequiredString(args.template, "template");
-      const compiled = compileInfographicNote(template, args.data);
-      if (!compiled.ok) throw new AppError("invalid_params", compiled.message, 400);
-      const document = { schemaVersion: INFOGRAPHIC_SCHEMA_VERSION, syntax: compiled.syntax };
-      const memo = await createMemoRecord(c.env.storage.db, auth.workspaceId, {
-        notebookId,
-        title: getOptionalString(args.title) ?? compiled.title,
-        contentMarkdown: serializeInfographicDocument(document),
-        contentJson: markdownToDoc(infographicFallbackMarkdown(document)),
-        tags: getOptionalStringArray(args.tags),
-      }, getAuditActor(c), getActorLabel(c));
-      return {
-        memo: memoWithoutInfographicPayload(memo),
-        infographic: true,
-        template,
-        revision: memo.revision,
-      };
-    }
-    case "create_diagram_memo": {
-      assertScope(auth, "write:memos");
-      const notebookId = getRequiredString(args.notebookId, "notebookId");
-      const ir = parseDiagramMemoIr(args);
-      const { compileDiagramIr } = await import("@edgeever/shared/diagram-layout");
-      // Generated mind maps and flowcharts start with the editor's default
-      // theme even when an agent supplies an arbitrary color scheme.
-      const document = compileDiagramIr(ir.kind === "mind-map" || ir.kind === "flowchart"
-        ? { ...ir, theme: DIAGRAM_DEFAULT_THEME }
-        : ir);
-      const contentMarkdown = serializeDiagramDocument(document);
-      if (!parseDiagramDocument(contentMarkdown)) {
-        throw new AppError("invalid_params", "The diagram graph could not be compiled", 400);
-      }
-      const memo = await createMemoRecord(c.env.storage.db, auth.workspaceId, {
-        notebookId,
-        title: getOptionalString(args.title) ?? undefined,
-        contentMarkdown,
-        tags: getOptionalStringArray(args.tags),
-      }, getAuditActor(c), getActorLabel(c));
+      }, actor, actorLabel, bind ?? undefined));
 
       return {
-        memo: memoWithoutDiagramPayload(memo),
-        diagramKind: document.kind,
-        diagram: diagramSemanticGraph(document),
+        memo: includeAllFormats ? memo : projectMcpMemo(memo),
+        ...(resourceIds.length ? { resources: await listResourcesForMemo(c.env.storage.db, auth.workspaceId, memo.id) } : {}),
       };
     }
-    case "create_poster_memo": {
-      assertScope(auth, "write:memos");
-      const { args: input, document } = compilePosterMemo(args);
-      const memo = await createMemoRecord(c.env.storage.db, auth.workspaceId, {
-        notebookId: input.notebookId, title: input.title,
-        contentMarkdown: serializePosterDocument(document), tags: input.tags,
-      }, getAuditActor(c), getActorLabel(c));
-      return { memo: { id: memo.id, title: memo.title, notebookId: memo.notebookId, revision: memo.revision }, poster: true, template: input.template, format: input.format };
-    }
-    case "request_poster_render": {
-      assertScope(auth, "write:memos");
+    case "create_resource_upload_url": {
       assertScope(auth, "write:resources");
-      return requestPosterRender(c.env.storage.db, auth.workspaceId, getRequiredString(args.memoId, "memoId"), args.expectedRevision as number, getOptionalString(args.templateId) ?? undefined);
-    }
-    case "get_poster_render_job": {
-      assertScope(auth, "read:memos");
-      const row = await readPosterRenderJob(c.env.storage.db, auth.workspaceId, getRequiredString(args.jobId, "jobId"));
-      if (!row) throw new AppError("not_found", "Render task not found", 404);
-      return posterRenderJob(row);
-    }
-    case "get_poster_capabilities": {
-      assertScope(auth, "read:memos");
-      return posterCapabilities();
-    }
-    case "get_poster_preview":
-    case "export_poster": {
-      assertScope(auth, "read:memos");
-      const memo = await getMemoDetail(c.env.storage.db, auth.workspaceId, getRequiredString(args.memoId, "memoId"));
-      if (!memo) throw new AppError("not_found", "Memo not found", 404);
-      const poster = parsePosterDocument(memo.contentMarkdown);
-      if (!poster) throw new AppError("not_poster", "Memo is not an editable poster", 400);
-      if (name === "export_poster" && args.format === "source") {
-        return { memoId: memo.id, revision: memo.revision, filename: `${(memo.title || "poster").replace(/[\\/:*?"<>|]/g, "_")}.json`, mimeType: "application/json", content: JSON.stringify(poster, null, 2) };
+      const kind = getRequiredString(args.kind, "kind");
+      if (kind !== "image" && kind !== "attachment") {
+        throw new AppError("invalid_params", 'kind must be "image" or "attachment".', 400);
       }
-      if (name === "export_poster" && args.format !== "saved_preview") throw new AppError("invalid_params", "Choose source or saved_preview", 400);
-      assertScope(auth, "read:resources");
-      const row = poster.previewResourceId ? await getResourceRow(c.env.storage.db, auth.workspaceId, poster.previewResourceId) : null;
-      if (!row || row.memo_id !== memo.id || row.kind !== "image") {
-        const unavailable = { available: false, memoId: memo.id, revision: memo.revision, reason: "browser_render_required", message: "No current rendered preview. Call request_poster_render with this revision and wait for an online desktop/Web workspace, or open and save the poster editor. Never present source or an old image as a current preview." };
-        if (name === "export_poster") throw new AppError("preview_unavailable", unavailable.message, 409);
-        return unavailable;
-      }
-      if (!["image/png", "image/jpeg", "image/webp"].includes(row.mime_type ?? "")) throw new AppError("preview_unavailable", "Preview is not a supported rendered image", 409);
-      const maxPreviewBytes = 4 * 1024 * 1024;
-      if (row.byte_size > maxPreviewBytes) throw new AppError("preview_too_large", "Preview exceeds 4 MiB. Export through the browser editor.", 413);
-      const storage = await resolveObjectStorage(c.env, row.storage_config_id);
-      const object = await storage.store.get(row.object_key);
-      if (!object) throw new AppError("preview_unavailable", "The preview image file is missing", 409);
-      if (object.size > maxPreviewBytes) {
-        await object.body.cancel();
-        throw new AppError("preview_too_large", "Preview exceeds 4 MiB. Export through the browser editor.", 413);
-      }
-      const bytes = new Uint8Array(await new Response(object.body).arrayBuffer());
-      if (!bytes.length || bytes.length > maxPreviewBytes) throw new AppError("preview_unavailable", "Invalid preview image size", 409);
-      return { available: true, memoId: memo.id, revision: memo.revision, resource: mapResource(row), renderer: "browser", image: { data: encodeBase64Data(bytes), mimeType: row.mime_type! } };
-    }
-    case "get_poster": {
-      assertScope(auth, "read:memos");
-      const memo = await getMemoDetail(c.env.storage.db, auth.workspaceId, getRequiredString(args.memoId, "memoId"));
-      if (!memo) throw new AppError("not_found", "Memo not found", 404);
-      const poster = parsePosterDocument(memo.contentMarkdown);
-      if (!poster) throw new AppError("not_poster", "Memo is not an editable poster", 400);
-      return { memo: { id: memo.id, title: memo.title, notebookId: memo.notebookId, revision: memo.revision }, poster };
-    }
-    case "update_poster": {
-      assertScope(auth, "write:memos");
-      const memoId = getRequiredString(args.memoId, "memoId");
-      const memo = await getMemoDetail(c.env.storage.db, auth.workspaceId, memoId);
-      if (!memo) throw new AppError("not_found", "Memo not found", 404);
-      if (memo.revision !== args.expectedRevision) throw new AppError("revision_conflict", "Poster changed. Read it again before editing.", 409);
-      const current = parsePosterDocument(memo.contentMarkdown);
-      if (!current) throw new AppError("not_poster", "Memo is not an editable poster", 400);
-      const mutation = applyPosterEdits(args, current);
-      const images = mutation.document.elements.filter(element => element.type === "image");
-      if (images.length) {
-        const owned = new Set((await listResourcesForMemo(c.env.storage.db, auth.workspaceId, memo.id))
-          .filter(resource => resource.kind === "image").map(resource => resource.id));
-        if (images.some(image => !owned.has(image.resourceId))) {
-          throw new AppError("invalid_params", "Poster images must be active image resources belonging to this memo", 400);
-        }
-      }
-      if (args.dryRun === true || !mutation.changed) return { dryRun: args.dryRun === true, memo, poster: mutation.document, changed: mutation.changed };
-      const result = await updateMemoRecord(c.env.storage.db, auth.workspaceId, memoId, {
-        expectedRevision: args.expectedRevision, contentMarkdown: serializePosterDocument(mutation.document),
-      }, getAuditActor(c), getActorLabel(c));
-      if (result.error !== undefined) throw new AppError(result.error, result.message, result.status ?? 400);
-      return { memo: result.memo, poster: mutation.document, changed: true };
-    }
-    case "get_diagram": {
-      assertScope(auth, "read:memos");
-      const memoId = getRequiredString(args.memoId, "memoId");
-      const memo = await getMemoDetail(c.env.storage.db, auth.workspaceId, memoId);
-      if (!memo) throw new AppError("not_found", "Memo not found", 404);
-      const document = parseDiagramDocument(memo.contentMarkdown);
-      if (!document) throw new AppError("not_diagram", "Memo is not an editable diagram", 400);
-      return {
-        memo: { id: memo.id, title: memo.title, revision: memo.revision, updatedAt: memo.updatedAt },
-        diagram: diagramSemanticGraph(document, args.includeLayout === true),
-      };
-    }
-    case "update_diagram": {
-      assertScope(auth, "write:memos");
-      const memoId = getRequiredString(args.memoId, "memoId");
-      if (typeof args.expectedRevision !== "number" || !Number.isInteger(args.expectedRevision) || args.expectedRevision < 0) {
-        throw new AppError("invalid_params", "expectedRevision must be a non-negative integer", 400);
-      }
-      const memo = await getMemoDetail(c.env.storage.db, auth.workspaceId, memoId);
-      if (!memo) throw new AppError("not_found", "Memo not found", 404);
-      if (memo.revision !== args.expectedRevision) {
-        throw new AppError("revision_conflict", "Diagram was updated elsewhere. Read it again before applying operations.", 409);
-      }
-      const current = parseDiagramDocument(memo.contentMarkdown);
-      if (!current) throw new AppError("not_diagram", "Memo is not an editable diagram", 400);
-      const mutation = await applyDiagramOperations(args, current);
-      if (args.dryRun === true) {
-        return {
-          dryRun: true,
-          memo: { id: memo.id, title: memo.title, revision: memo.revision, updatedAt: memo.updatedAt },
-          changes: mutation.changes,
-          diagram: diagramSemanticGraph(mutation.document),
-        };
-      }
-      const result = await updateMemoRecord(c.env.storage.db, auth.workspaceId, memoId, {
-        expectedRevision: args.expectedRevision,
-        contentMarkdown: mutation.contentMarkdown,
-      }, getAuditActor(c), getActorLabel(c));
-      if (result.error !== undefined) {
-        throw new AppError(result.error, result.message, result.status ?? 400);
-      }
-      return {
-        memo: { id: result.memo.id, title: result.memo.title, revision: result.memo.revision, updatedAt: result.memo.updatedAt },
-        changes: mutation.changes,
-        diagram: diagramSemanticGraph(mutation.document),
-      };
+      return await createPendingResourceUpload(c, auth, {
+        kind,
+        mimeType: getRequiredString(args.mimeType, "mimeType"),
+        filename: getOptionalString(args.filename),
+        byteSize: typeof args.byteSize === "number" ? args.byteSize : Number.NaN,
+        label: getOptionalString(args.label),
+      });
     }
     case "import_memos": {
       assertScope(auth, "write:memos");
+      assertNotebookAccess(notebookAccess, "write", getRequiredString(args.notebookId, "notebookId"), "import memos");
       return await importMemosRecord(c.env.storage.db, auth.workspaceId, {
         source: getRequiredString(args.source, "source"),
         notebookId: getRequiredString(args.notebookId, "notebookId"),
@@ -663,11 +395,21 @@ export const callMcpTool = async (
         dryRun: args.dryRun === true,
         actor: getAuditActor(c),
         actorLabel: getActorLabel(c),
+        notebookAccess,
       });
     }
     case "update_memo": {
       assertScope(auth, "write:memos");
+      const includeAllFormats = includeAllMemoFormats(args.format);
       const memoId = getRequiredString(args.memoId, "memoId");
+      if (notebookAccess.restricted) {
+        const existing = await getMemoDetail(c.env.storage.db, auth.workspaceId, memoId);
+        if (existing) assertMemoAccess(existing, "write", "update this memo");
+        const targetNotebookId = getOptionalString(args.notebookId);
+        if (targetNotebookId) {
+          assertNotebookAccess(notebookAccess, "write", targetNotebookId, "move this memo");
+        }
+      }
       if (args.contentMarkdown !== undefined) {
         const existing = await getMemoDetail(c.env.storage.db, auth.workspaceId, memoId);
         if (existing && parseDiagramDocument(existing.contentMarkdown)) {
@@ -694,10 +436,19 @@ export const callMcpTool = async (
             400,
           );
         }
+        if (existing && hasWhiteboardDocumentMarker(existing.contentMarkdown)) {
+          throw new AppError(
+            "whiteboard_update_required",
+            "Whiteboard content cannot be replaced through update_memo.",
+            400,
+          );
+        }
       }
       const actor = getAuditActor(c);
       const actorLabel = getActorLabel(c);
-      const result = await updateMemoRecord(
+      const resourceIds = parseResourceIds(args.resourceIds) ?? [];
+      const bind = await preparePendingResourceBinding(c.env.storage.db, auth, resourceIds, actor);
+      const result = await withBindingConflict(Boolean(bind), () => updateMemoRecord(
         c.env.storage.db,
         auth.workspaceId,
         memoId,
@@ -715,18 +466,24 @@ export const callMcpTool = async (
           updatedAt: getOptionalString(args.updatedAt) ?? undefined,
         },
         actor,
-        actorLabel
-      );
+        actorLabel,
+        false,
+        bind ? { before: [], after: bind } : undefined,
+      ));
 
       if ("error" in result) {
         throw new Error(result.message);
       }
 
-      return { memo: result.memo };
+      return {
+        memo: includeAllFormats ? result.memo : projectMcpMemo(result.memo),
+        ...(resourceIds.length ? { resources: await listResourcesForMemo(c.env.storage.db, auth.workspaceId, memoId) } : {}),
+      };
     }
     case "trash_memos": {
       assertScope(auth, "write:memos");
       const memoIds = getRequiredStringArray(args.memoIds, "memoIds");
+      await assertBulkMemoAccess(memoIds, 0, "move these memos to trash");
 
       if (args.dryRun === true) {
         return { dryRun: true, memos: await getMemosForBulkAction(c.env.storage.db, auth.workspaceId, memoIds, 0) };
@@ -738,6 +495,7 @@ export const callMcpTool = async (
     case "restore_memos": {
       assertScope(auth, "write:memos");
       const memoIds = getRequiredStringArray(args.memoIds, "memoIds");
+      await assertBulkMemoAccess(memoIds, 1, "restore these memos");
 
       if (args.dryRun === true) {
         return { dryRun: true, memos: await getMemosForBulkAction(c.env.storage.db, auth.workspaceId, memoIds, 1) };
@@ -754,6 +512,7 @@ export const callMcpTool = async (
       if (!memo) {
         throw new AppError("not_found", "Memo not found", 404);
       }
+      assertMemoAccess(memo, "write", "upload an image to this memo");
 
       const mimeType = getRequiredString(args.mimeType, "mimeType");
       const filename = getOptionalString(args.filename) ?? `image${inferImageExtension("", mimeType)}`;
@@ -777,6 +536,8 @@ export const callMcpTool = async (
       assertScope(auth, "write:memos");
       const notebookId = getRequiredString(args.notebookId, "notebookId");
       const memoIds = getRequiredStringArray(args.memoIds, "memoIds");
+      assertNotebookAccess(notebookAccess, "write", notebookId, "move memos into this notebook");
+      await assertBulkMemoAccess(memoIds, 0, "move these memos");
       const target = await getNotebook(c.env.storage.db, auth.workspaceId, notebookId);
 
       if (!target) {
@@ -803,6 +564,7 @@ export const callMcpTool = async (
         dryRun: args.dryRun === true,
         actor: getAuditActor(c),
         actorLabel: getActorLabel(c),
+        notebookAccess,
       });
     }
     case "remove_tags_from_memos": {
@@ -815,6 +577,7 @@ export const callMcpTool = async (
         dryRun: args.dryRun === true,
         actor: getAuditActor(c),
         actorLabel: getActorLabel(c),
+        notebookAccess,
       });
     }
     case "rename_tag": {
@@ -823,10 +586,10 @@ export const callMcpTool = async (
       const to = getRequiredString(args.to, "to");
 
       if (args.dryRun === true) {
-        return await previewTagRename(c.env.storage.db, auth.workspaceId, from, to);
+        return await previewTagRename(c.env.storage.db, auth.workspaceId, from, to, notebookAccess);
       }
 
-      const updated = await updateTagAcrossMemos(c.env.storage.db, auth.workspaceId, from, to, getAuditActor(c), getActorLabel(c));
+      const updated = await updateTagAcrossMemos(c.env.storage.db, auth.workspaceId, from, to, getAuditActor(c), getActorLabel(c), notebookAccess);
       return { ok: true, updated };
     }
     case "delete_tag": {
@@ -834,22 +597,28 @@ export const callMcpTool = async (
       const tag = getRequiredString(args.tag, "tag");
 
       if (args.dryRun === true) {
-        return await previewTagRename(c.env.storage.db, auth.workspaceId, tag, null);
+        return await previewTagRename(c.env.storage.db, auth.workspaceId, tag, null, notebookAccess);
       }
 
-      const updated = await updateTagAcrossMemos(c.env.storage.db, auth.workspaceId, tag, null, getAuditActor(c), getActorLabel(c));
+      const updated = await updateTagAcrossMemos(c.env.storage.db, auth.workspaceId, tag, null, getAuditActor(c), getActorLabel(c), notebookAccess);
       return { ok: true, updated };
     }
     case "merge_memos": {
       assertScope(auth, "write:memos");
+      const mergeMemoIds = getRequiredStringArray(args.memoIds, "memoIds");
+      const mergeTarget = getOptionalString(args.notebookId);
+      if (mergeTarget) {
+        assertNotebookAccess(notebookAccess, "write", mergeTarget, "merge memos into this notebook");
+      }
+      await assertBulkMemoAccess(mergeMemoIds, 0, "merge these memos");
       const actor = getAuditActor(c);
       const actorLabel = getActorLabel(c);
       const memo = await mergeMemosRecord(
         c.env.storage.db,
         auth.workspaceId,
         {
-          memoIds: getRequiredStringArray(args.memoIds, "memoIds"),
-          notebookId: getOptionalString(args.notebookId) ?? undefined,
+          memoIds: mergeMemoIds,
+          notebookId: mergeTarget ?? undefined,
           title: getOptionalString(args.title) ?? undefined,
         },
         actor,
@@ -866,6 +635,7 @@ export const callMcpTool = async (
       if (!memo) {
         throw new AppError("not_found", "Memo not found", 404);
       }
+      assertMemoAccess(memo, "write", "upload an attachment to this memo");
 
       const filename = getRequiredString(args.filename, "filename");
       const bytes = await decodeBase64Data(getRequiredString(args.dataBase64, "dataBase64"));
@@ -891,20 +661,49 @@ export const callMcpTool = async (
       if (!memo) {
         throw new AppError("not_found", "Memo not found", 404);
       }
+      assertMemoAccess(memo, "read", "list resources of this memo");
 
       return { resources: await listResourcesForMemo(c.env.storage.db, auth.workspaceId, memoId) };
     }
     case "list_resources": {
       assertScope(auth, "read:resources");
-      return await listResourcesForMcp(c.env.storage.db, auth.workspaceId, clampNumber(Number(args.limit ?? 100), 1, 500));
+      return await listResourcesForMcp(c.env.storage.db, auth.workspaceId, clampNumber(Number(args.limit ?? 100), 1, 500), notebookAccess);
+    }
+    case "read_resource": {
+      assertScope(auth, "read:resources");
+      return await readWorkspaceResource(
+        c,
+        auth,
+        {
+          resourceId: getRequiredString(args.resourceId, "resourceId"),
+          offset: args.offset,
+          maxBytes: args.maxBytes,
+        },
+        notebookAccess,
+        options,
+      );
+    }
+    case "create_resource_download_url": {
+      assertScope(auth, "read:resources");
+      return await createResourceDownloadUrl(
+        c,
+        auth,
+        getRequiredString(args.resourceId, "resourceId"),
+        notebookAccess,
+      );
     }
     case "list_memo_revisions": {
       assertScope(auth, "read:memos");
+      const revisionMemoId = getRequiredString(args.memoId, "memoId");
+      // Include trashed memos: the revision service reads them, so the guard
+      // must authorize the same deleted state it will actually serve.
+      const revisionMemo = await getMemoDetail(c.env.storage.db, auth.workspaceId, revisionMemoId, true);
+      if (revisionMemo) assertMemoAccess(revisionMemo, "read", "list revisions of this memo");
       return {
         revisions: await listMemoRevisionsService(
           c.env.storage.db,
           auth.workspaceId,
-          getRequiredString(args.memoId, "memoId"),
+          revisionMemoId,
           clampNumber(Number(args.limit ?? 50), 1, 100),
           getMemoDetail,
         ),
@@ -913,6 +712,11 @@ export const callMcpTool = async (
     case "restore_memo_revision": {
       assertScope(auth, "write:memos");
       const memoId = getRequiredString(args.memoId, "memoId");
+      // Include trashed memos: restoring a trashed memo's revision is a write
+      // to that memo, so the guard must authorize the trashed state too.
+      const revisionMemo = await getMemoDetail(c.env.storage.db, auth.workspaceId, memoId, true);
+      if (!revisionMemo) throw new AppError("not_found", "Memo not found", 404);
+      assertMemoAccess(revisionMemo, "write", "restore this memo's revision");
       const revisionId = getRequiredString(args.revisionId, "revisionId");
       const revision = await getMemoRevisionRowService(c.env.storage.db, auth.workspaceId, memoId, revisionId);
 
@@ -932,12 +736,16 @@ export const callMcpTool = async (
           revisionId,
           getAuditActor(c),
           getActorLabel(c),
-          { getMemoDetail, getMemoDetailRow },
+          { getMemoDetail, getMemoDetailRow, updateMemoRecord },
         ),
       };
     }
     case "move_notebook": {
       assertScope(auth, "write:notebooks");
+      assertNotebookAccess(notebookAccess, "write", getRequiredString(args.notebookId, "notebookId"), "move this notebook");
+      if (args.parentId) {
+        assertNotebookAccess(notebookAccess, "write", getRequiredString(args.parentId, "parentId"), "move a notebook under this parent");
+      }
       const actor = getAuditActor(c);
       const notebook = await updateNotebookRecord(
         c.env.storage.db,
@@ -954,6 +762,7 @@ export const callMcpTool = async (
     }
     case "delete_notebook": {
       assertScope(auth, "write:notebooks");
+      assertNotebookAccess(notebookAccess, "write", getRequiredString(args.notebookId, "notebookId"), "delete this notebook");
       if (Object.keys(args).some((key) => key !== "notebookId" && key !== "dryRun")) {
         throw new AppError("invalid_params", "Only notebookId and dryRun are supported; recursive note deletion is not available", 400);
       }
@@ -968,6 +777,18 @@ export const callMcpTool = async (
       assertScope(auth, "write:notebooks");
       const actor = getAuditActor(c);
       const name = getRequiredString(args.name, "name");
+
+      if (args.parentId) {
+        assertNotebookAccess(notebookAccess, "write", getRequiredString(args.parentId, "parentId"), "create a notebook under this parent");
+      } else if (notebookAccess.restricted) {
+        // Whitelist boundary: a restricted token cannot create top-level
+        // notebooks (it could not access them afterwards anyway).
+        throw new AppError(
+          "notebook_access_denied",
+          "This API token is restricted to specific notebooks and cannot create top-level notebooks. Update the token's notebook access in EdgeEver settings.",
+          403,
+        );
+      }
 
       if (name.length > 80) {
         throw new AppError("invalid_params", "name must be at most 80 characters", 400);
@@ -988,6 +809,7 @@ export const callMcpTool = async (
     }
     case "rename_notebook": {
       assertScope(auth, "write:notebooks");
+      assertNotebookAccess(notebookAccess, "write", getRequiredString(args.notebookId, "notebookId"), "rename this notebook");
       const name = getRequiredString(args.name, "name");
 
       if (name.length > 80) {
@@ -1006,7 +828,7 @@ export const callMcpTool = async (
     }
     case "get_notebook": {
       assertScope(auth, "read:notebooks");
-      const notebook = await getNotebook(c.env.storage.db, auth.workspaceId, getRequiredString(args.notebookId, "notebookId"));
+      const notebook = await getNotebook(c.env.storage.db, auth.workspaceId, getRequiredString(args.notebookId, "notebookId"), notebookAccess);
       if (!notebook) {
         throw new AppError("not_found", "Notebook not found in the authenticated user's workspace.", 404);
       }
@@ -1024,258 +846,25 @@ export const callMcpTool = async (
             : undefined,
           exact: args.exact === true,
           limit: clampNumber(Number(args.limit ?? 20), 1, 50),
+          notebookAccess,
         }),
       };
     }
     case "resolve_notebook_path": {
       assertScope(auth, "read:notebooks");
-      return await resolveNotebookPath(c.env.storage.db, auth.workspaceId, getRequiredString(args.path, "path"));
+      return await resolveNotebookPath(c.env.storage.db, auth.workspaceId, getRequiredString(args.path, "path"), notebookAccess);
     }
     case "list_notebooks": {
       assertScope(auth, "read:notebooks");
-      return { notebooks: await listNotebooks(c.env.storage.db, auth.workspaceId) };
+      return { notebooks: await listNotebooks(c.env.storage.db, auth.workspaceId, notebookAccess) };
     }
     case "list_tags": {
       assertScope(auth, "read:tags");
-      return { tags: await listTagSummaries(c.env.storage.db, auth.workspaceId) };
+      return { tags: await listTagSummaries(c.env.storage.db, auth.workspaceId, notebookAccess) };
     }
     case "get_workspace_stats": {
       assertScope(auth, "read:memos");
-      return await getWorkspaceStats(c.env.storage.db, auth.workspaceId);
-    }
-    case "list_note_templates": {
-      assertScope(auth, "read:memos");
-      return { templates: await listMemoTemplates(c.env.storage.db, auth.workspaceId) };
-    }
-    case "get_note_template": {
-      assertScope(auth, "read:memos");
-      const template = await getMemoTemplate(
-        c.env.storage.db,
-        auth.workspaceId,
-        getRequiredString(args.templateId, "templateId"),
-      );
-      if (!template) throw new AppError("not_found", "Template not found", 404);
-      return { template };
-    }
-    case "create_note_template": {
-      assertScope(auth, "write:memos");
-      assertMcpMutationAllowed(c.env);
-      const input = parseMcpInput(TemplateCreateSchema, args);
-      const memo = input.memoId
-        ? await getMemoDetail(c.env.storage.db, auth.workspaceId, input.memoId)
-        : null;
-      if (input.memoId && !memo) throw new AppError("not_found", "Memo not found", 404);
-
-      const id = createId("template");
-      const now = isoNow();
-      const title = memo?.title ?? (input.title?.trim() || null);
-      const contentMarkdown = memo?.contentMarkdown ?? input.contentMarkdown ?? "";
-      const tags = memo?.tags ?? input.tags ?? [];
-      const contentJson = memo?.contentJson ?? markdownToDoc(contentMarkdown);
-      await c.env.storage.db.prepare(
-        `INSERT INTO memo_templates (
-           id, workspace_id, name, description, title, content_json, content_markdown, tags_json, created_at, updated_at
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-      ).bind(
-        id,
-        auth.workspaceId,
-        input.name.trim(),
-        input.description?.trim() || null,
-        title,
-        JSON.stringify(contentJson),
-        contentMarkdown,
-        JSON.stringify(tags),
-        now,
-        now,
-      ).run();
-      const actor = getAuditActor(c);
-      await audit(c.env.storage.db, actor.actorType, actor.actorId, "template.create", "template", id, {
-        memoId: input.memoId ?? null,
-      });
-      return { template: await getMemoTemplate(c.env.storage.db, auth.workspaceId, id) };
-    }
-    case "update_note_template": {
-      assertScope(auth, "write:memos");
-      assertMcpMutationAllowed(c.env);
-      const templateId = getRequiredString(args.templateId, "templateId");
-      const input = parseMcpInput(TemplateUpdateSchema, args);
-      if (Object.keys(input).length === 0) {
-        throw new AppError("invalid_params", "At least one template field is required.", 400);
-      }
-      const current = await getMemoTemplate(c.env.storage.db, auth.workspaceId, templateId);
-      if (!current) throw new AppError("not_found", "Template not found", 404);
-
-      const contentMarkdown = input.contentMarkdown ?? current.contentMarkdown;
-      const contentJson = input.contentMarkdown !== undefined
-        ? markdownToDoc(contentMarkdown)
-        : current.contentJson;
-      const now = isoNow();
-      await c.env.storage.db.prepare(
-        `UPDATE memo_templates
-         SET name = ?, description = ?, title = ?, content_json = ?, content_markdown = ?, tags_json = ?, updated_at = ?
-         WHERE id = ? AND workspace_id = ?`,
-      ).bind(
-        input.name ?? current.name,
-        input.description !== undefined ? input.description?.trim() || null : current.description,
-        input.title !== undefined ? input.title?.trim() || null : current.title,
-        JSON.stringify(contentJson),
-        contentMarkdown,
-        JSON.stringify(input.tags ?? current.tags),
-        now,
-        templateId,
-        auth.workspaceId,
-      ).run();
-      const actor = getAuditActor(c);
-      await audit(c.env.storage.db, actor.actorType, actor.actorId, "template.update", "template", templateId, {});
-      return { template: await getMemoTemplate(c.env.storage.db, auth.workspaceId, templateId) };
-    }
-    case "delete_note_template": {
-      assertScope(auth, "write:memos");
-      assertMcpMutationAllowed(c.env);
-      const templateId = getRequiredString(args.templateId, "templateId");
-      const current = await getMemoTemplate(c.env.storage.db, auth.workspaceId, templateId);
-      if (!current) throw new AppError("not_found", "Template not found", 404);
-      await c.env.storage.db.prepare(
-        `DELETE FROM memo_templates WHERE id = ? AND workspace_id = ?`,
-      ).bind(templateId, auth.workspaceId).run();
-      const actor = getAuditActor(c);
-      await audit(c.env.storage.db, actor.actorType, actor.actorId, "template.delete", "template", templateId, {});
-      return { ok: true };
-    }
-    case "use_note_template": {
-      assertScope(auth, "write:memos");
-      assertMcpMutationAllowed(c.env);
-      const templateId = getRequiredString(args.templateId, "templateId");
-      const template = await getMemoTemplate(c.env.storage.db, auth.workspaceId, templateId);
-      if (!template) throw new AppError("not_found", "Template not found", 404);
-      const memo = await createMemoRecord(c.env.storage.db, auth.workspaceId, {
-        notebookId: getRequiredString(args.notebookId, "notebookId"),
-        title: template.title ?? undefined,
-        contentMarkdown: template.contentMarkdown,
-        tags: template.tags,
-      }, getAuditActor(c), getActorLabel(c));
-      const actor = getAuditActor(c);
-      await audit(c.env.storage.db, actor.actorType, actor.actorId, "template.use", "template", templateId, { memoId: memo.id });
-      return { memo };
-    }
-    case "list_ai_instructions": {
-      assertScope(auth, "read:memos");
-      return {
-        instructions: await listAiPromptTemplates(
-          c.env.storage.db,
-          auth.workspaceId,
-          getOptionalString(args.locale),
-        ),
-      };
-    }
-    case "get_ai_instruction": {
-      assertScope(auth, "read:memos");
-      const row = await getAiPromptTemplateRow(
-        c.env.storage.db,
-        auth.workspaceId,
-        getRequiredString(args.instructionId, "instructionId"),
-      );
-      if (!row) throw new AppError("not_found", "AI instruction not found", 404);
-      return { instruction: mapAiPromptTemplateRow(row, getOptionalString(args.locale)) };
-    }
-    case "create_ai_instruction": {
-      assertScope(auth, "write:memos");
-      assertMcpMutationAllowed(c.env);
-      const input = parseMcpInput(AiPromptTemplateCreateSchema, args);
-      const id = createId("aiprompt");
-      const now = isoNow();
-      const actor = getAuditActor(c);
-      await c.env.storage.db.batch([
-        c.env.storage.db.prepare(
-          `INSERT INTO ai_prompt_templates (
-             id, workspace_id, seed_key, action, parameter_kind, result_mode,
-             name, description, instruction,
-             name_customized, description_customized, instruction_customized,
-             created_at, updated_at
-           ) VALUES (?, ?, NULL, 'custom', ?, ?, ?, ?, ?, 1, 1, 1, ?, ?)`,
-        ).bind(
-          id,
-          auth.workspaceId,
-          input.parameterKind,
-          input.resultMode,
-          input.name.trim(),
-          input.description?.trim() || null,
-          input.instruction.trim(),
-          now,
-          now,
-        ),
-        auditStatement(c.env.storage.db, actor.actorType, actor.actorId, "ai_prompt.create", "ai_prompt", id, {}),
-      ]);
-      const row = await getAiPromptTemplateRow(c.env.storage.db, auth.workspaceId, id);
-      return { instruction: mapAiPromptTemplateRow(row!, getOptionalString(args.locale)) };
-    }
-    case "update_ai_instruction": {
-      assertScope(auth, "write:memos");
-      assertMcpMutationAllowed(c.env);
-      const instructionId = getRequiredString(args.instructionId, "instructionId");
-      const input = parseMcpInput(AiPromptTemplateUpdateSchema, args);
-      const current = await getAiPromptTemplateRow(c.env.storage.db, auth.workspaceId, instructionId);
-      if (!current) throw new AppError("not_found", "AI instruction not found", 404);
-
-      const now = isoNow();
-      const actor = getAuditActor(c);
-      await c.env.storage.db.batch([
-        c.env.storage.db.prepare(
-          `UPDATE ai_prompt_templates
-           SET name = ?, description = ?, instruction = ?,
-               parameter_kind = ?, result_mode = ?,
-               name_customized = ?, description_customized = ?, instruction_customized = ?,
-               updated_at = ?
-           WHERE id = ? AND workspace_id = ?`,
-        ).bind(
-          input.name?.trim() ?? current.name,
-          input.description !== undefined ? input.description?.trim() || null : current.description,
-          input.instruction?.trim() ?? current.instruction,
-          input.parameterKind ?? current.parameter_kind,
-          input.resultMode ?? current.result_mode,
-          input.name !== undefined ? 1 : current.name_customized,
-          input.description !== undefined ? 1 : current.description_customized,
-          input.instruction !== undefined ? 1 : current.instruction_customized,
-          now,
-          instructionId,
-          auth.workspaceId,
-        ),
-        auditStatement(c.env.storage.db, actor.actorType, actor.actorId, "ai_prompt.update", "ai_prompt", instructionId, {}),
-      ]);
-      const row = await getAiPromptTemplateRow(c.env.storage.db, auth.workspaceId, instructionId);
-      return { instruction: mapAiPromptTemplateRow(row!, getOptionalString(args.locale)) };
-    }
-    case "delete_ai_instruction": {
-      assertScope(auth, "write:memos");
-      assertMcpMutationAllowed(c.env);
-      const instructionId = getRequiredString(args.instructionId, "instructionId");
-      const current = await getAiPromptTemplateRow(c.env.storage.db, auth.workspaceId, instructionId);
-      if (!current) throw new AppError("not_found", "AI instruction not found", 404);
-      const actor = getAuditActor(c);
-      await c.env.storage.db.batch([
-        c.env.storage.db.prepare(
-          `DELETE FROM ai_prompt_templates WHERE id = ? AND workspace_id = ?`,
-        ).bind(instructionId, auth.workspaceId),
-        auditStatement(c.env.storage.db, actor.actorType, actor.actorId, "ai_prompt.delete", "ai_prompt", instructionId, {}),
-      ]);
-      return { ok: true };
-    }
-    case "restore_default_ai_instructions": {
-      assertScope(auth, "write:memos");
-      assertMcpMutationAllowed(c.env);
-      const result = await restoreMissingDefaultAiPrompts(c.env.storage.db, auth.workspaceId);
-      if (result.restoredCount > 0) {
-        const actor = getAuditActor(c);
-        await audit(c.env.storage.db, actor.actorType, actor.actorId, "ai_prompt.restore_defaults", "workspace", auth.workspaceId, result);
-      }
-      return {
-        ...result,
-        instructions: await listAiPromptTemplates(
-          c.env.storage.db,
-          auth.workspaceId,
-          getOptionalString(args.locale),
-        ),
-      };
+      return await getWorkspaceStats(c.env.storage.db, auth.workspaceId, notebookAccess);
     }
     default:
       throw new Error(`Unknown tool: ${name}`);

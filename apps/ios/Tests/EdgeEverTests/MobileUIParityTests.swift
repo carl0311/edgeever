@@ -35,6 +35,20 @@ final class MobileUIParityTests: XCTestCase {
         XCTAssertFalse(settings.showTitle)
     }
 
+    func testImageShareKeepsSixCoreTemplatesAndMigratesRetiredOnes() throws {
+        XCTAssertEqual(
+            NoteImageSharePreferences.selectableTemplates(includePro: false).map(\.id),
+            ["glass", "quote", "book", "memo", "black-sun", "code"]
+        )
+        for (retired, expected) in [("bento", "glass"), ("frame", "memo"), ("handwritten", "book")] {
+            let raw = "{\"theme\":\"\(retired)\",\"fontStyle\":\"serif\",\"showTitle\":true}"
+            let settings = try JSONDecoder().decode(NoteImageSharePreferences.self, from: Data(raw.utf8))
+            XCTAssertEqual(settings.theme, expected)
+            XCTAssertEqual(settings.fontStyle, "serif")
+            XCTAssertTrue(settings.showTitle)
+        }
+    }
+
     func testImageShareInvalidFieldsDoNotDiscardValidChoices() throws {
         let raw = #"{"theme":"removed","fontStyle":"serif","fontSize":12,"cardWidth":"compact","format":"svg","showTitle":false,"showNotebook":true,"showTags":"true","showUpdatedAt":false,"showBranding":false}"#
         let settings = try JSONDecoder().decode(NoteImageSharePreferences.self, from: Data(raw.utf8))
@@ -62,20 +76,88 @@ final class MobileUIParityTests: XCTestCase {
     }
 
     func testUnmatchedSystemLanguageUsesEnglishUI() {
-        // Japanese is a first-class UI language, so a Japanese system no longer falls back to English.
+        // All 9 product languages resolve directly instead of falling back to English.
         XCTAssertFalse(AppUILocale.usesEnglish(preferenceCode: "system", systemLanguageCode: "ja"))
         XCTAssertEqual(AppUILocale.language(preferenceCode: "system", systemLanguageCode: "ja"), .japanese)
-        // Polish is a first-class UI language as well.
         XCTAssertFalse(AppUILocale.usesEnglish(preferenceCode: "system", systemLanguageCode: "pl"))
         XCTAssertEqual(AppUILocale.language(preferenceCode: "system", systemLanguageCode: "pl"), .polish)
         XCTAssertEqual(AppUILocale.language(preferenceCode: "pl", systemLanguageCode: "zh"), .polish)
         XCTAssertEqual(AppUILocale.language(preferenceCode: "system", systemLanguageCode: "PL"), .polish)
-        XCTAssertTrue(AppUILocale.usesEnglish(preferenceCode: "system", systemLanguageCode: "fr"))
+        XCTAssertEqual(AppUILocale.language(preferenceCode: "system", systemLanguageCode: "zh-Hant-TW"), .traditionalChinese)
+        XCTAssertEqual(AppUILocale.language(preferenceCode: "system", systemLanguageCode: "zh-HK"), .traditionalChinese)
+        XCTAssertEqual(AppUILocale.language(preferenceCode: "system", systemLanguageCode: "zh-MO"), .traditionalChinese)
+        XCTAssertEqual(AppUILocale.language(preferenceCode: "system", systemLanguageCode: "zh-Hans-CN"), .chinese)
+        XCTAssertEqual(AppUILocale.language(preferenceCode: "system", systemLanguageCode: "ru-RU"), .russian)
+        XCTAssertEqual(AppUILocale.language(preferenceCode: "system", systemLanguageCode: "es-MX"), .spanish)
+        XCTAssertEqual(AppUILocale.language(preferenceCode: "system", systemLanguageCode: "de-AT"), .german)
+        XCTAssertEqual(AppUILocale.language(preferenceCode: "system", systemLanguageCode: "fr-CA"), .french)
+        XCTAssertEqual(
+            AppUILocale.language(preferenceCode: "system", preferredLanguages: ["ko-KR", "zh-Hant-TW", "en-US"]),
+            .traditionalChinese
+        )
+        XCTAssertTrue(AppUILocale.usesEnglish(preferenceCode: "system", systemLanguageCode: "ko"))
         XCTAssertTrue(AppUILocale.usesEnglish(preferenceCode: "system", systemLanguageCode: "en"))
         XCTAssertTrue(AppUILocale.usesEnglish(preferenceCode: "system", systemLanguageCode: nil))
         XCTAssertFalse(AppUILocale.usesEnglish(preferenceCode: "system", systemLanguageCode: "zh"))
         XCTAssertFalse(AppUILocale.usesEnglish(preferenceCode: "zh-CN", systemLanguageCode: "ja"))
         XCTAssertTrue(AppUILocale.usesEnglish(preferenceCode: "en-US", systemLanguageCode: "zh"))
+    }
+
+    @MainActor
+    func testNineLanguageCatalogTranslatesStaticAndTemplateStrings() throws {
+        XCTAssertTrue(IOSLocaleCatalog.shared.isLoaded, "iOSLocaleCatalog.json must be bundled")
+        let suite = "locale-catalog-\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let preferences = PreferencesStore(defaults: defaults)
+
+        let expectedByLocale: [(String, String, String)] = [
+            ("zh-CN", "常规设置", "已选择 3 条"),
+            ("zh-TW", "常規設定", "已選取 3 篇"),
+            ("en-US", "General", "3 selected"),
+            ("ja", "一般", "3 件選択中"),
+            ("pl", "Ogólne", "Zaznaczone: 3"),
+            ("ru", "Основные", "Выбрано: 3"),
+            ("es", "General", "3 seleccionadas"),
+            ("de", "Allgemein", "3 ausgewählt"),
+            ("fr", "Général", "3 sélectionnées"),
+        ]
+
+        for (code, expectedGeneral, expectedSelected) in expectedByLocale {
+            preferences.localeCode = code
+            XCTAssertEqual(preferences.apiLocale, code)
+            XCTAssertEqual(
+                preferences.t("常规设置", en: "General", pl: "Ogólne"),
+                expectedGeneral,
+                "Unexpected static translation for \(code)"
+            )
+            XCTAssertEqual(
+                preferences.t("已选择 3 条", en: "3 selected", pl: "Zaznaczone: 3"),
+                expectedSelected,
+                "Unexpected template translation for \(code)"
+            )
+        }
+    }
+
+    @MainActor
+    func testInteractivePopGestureGuardAndEdgeSwipeGeometry() {
+        XCTAssertFalse(InteractivePopGestureController.shouldBeginPop(viewControllerCount: 0, hasActiveTransition: false))
+        XCTAssertFalse(InteractivePopGestureController.shouldBeginPop(viewControllerCount: 1, hasActiveTransition: false))
+        XCTAssertFalse(InteractivePopGestureController.shouldBeginPop(viewControllerCount: 2, hasActiveTransition: true))
+        XCTAssertTrue(InteractivePopGestureController.shouldBeginPop(viewControllerCount: 2, hasActiveTransition: false))
+
+        let nav = UINavigationController(rootViewController: UIViewController())
+        InteractivePopGestureController.attach(to: nav)
+        XCTAssertEqual(nav.interactivePopGestureRecognizer?.isEnabled, true)
+        XCTAssertNotNil(nav.interactivePopGestureRecognizer?.delegate)
+
+        XCTAssertTrue(EdgeSwipeBackGesture.isEligibleStart(x: 10))
+        XCTAssertFalse(EdgeSwipeBackGesture.isEligibleStart(x: 40))
+        XCTAssertTrue(EdgeSwipeBackGesture.isHorizontalSwipe(translation: CGSize(width: 24, height: 6)))
+        XCTAssertFalse(EdgeSwipeBackGesture.isHorizontalSwipe(translation: CGSize(width: 24, height: 30)))
+        XCTAssertTrue(EdgeSwipeBackGesture.shouldComplete(translation: CGSize(width: 72, height: 0), predictedEndTranslation: CGSize(width: 80, height: 0)))
+        XCTAssertTrue(EdgeSwipeBackGesture.shouldComplete(translation: CGSize(width: 30, height: 0), predictedEndTranslation: CGSize(width: 140, height: 0)))
+        XCTAssertFalse(EdgeSwipeBackGesture.shouldComplete(translation: CGSize(width: 30, height: 0), predictedEndTranslation: CGSize(width: 60, height: 0)))
     }
 
     func testToggleFilterReturnsToAllWhenPressedAgain() {
@@ -156,8 +238,11 @@ final class MobileUIParityTests: XCTestCase {
         )
 
         XCTAssertEqual(MemoListTimestampField.resolve(for: .createdDesc).value(from: memo), memo.createdAt)
+        XCTAssertEqual(MemoListTimestampField.resolve(for: .createdAsc).value(from: memo), memo.createdAt)
         XCTAssertEqual(MemoListTimestampField.resolve(for: .updatedDesc).value(from: memo), memo.updatedAt)
+        XCTAssertEqual(MemoListTimestampField.resolve(for: .updatedAsc).value(from: memo), memo.updatedAt)
         XCTAssertEqual(MemoListTimestampField.resolve(for: .titleAsc).value(from: memo), memo.updatedAt)
+        XCTAssertEqual(MemoListTimestampField.resolve(for: .titleDesc).value(from: memo), memo.updatedAt)
     }
 
     func testMemoDetailDateIncludesHistoricalYear() {
@@ -340,6 +425,82 @@ final class MobileUIParityTests: XCTestCase {
         XCTAssertEqual(target?.resourceId, "res_file_1")
         XCTAssertEqual(target?.filename, "brief.pdf")
         XCTAssertEqual(target?.kind, .attachment)
+        XCTAssertFalse(target?.isVideo ?? true)
+    }
+
+    func testResourceTargetAndVideoPlaybackSourceResolve() async throws {
+        let mp4Target = ResourceTarget.parse("""
+        {"kind":"attachment","href":"/api/v1/resources/res_vid_1/blob","filename":"附件：clip.mp4","resourceId":"res_vid_1"}
+        """)
+        XCTAssertEqual(mp4Target?.isVideo, true)
+
+        let mimeTarget = ResourceTarget.parse("""
+        {"kind":"attachment","href":"/api/v1/resources/res_vid_2/blob","filename":"stream","mimeType":"video/mp4","resourceId":"res_vid_2"}
+        """)
+        XCTAssertEqual(mimeTarget?.mimeType, "video/mp4")
+        XCTAssertEqual(mimeTarget?.isVideo, true)
+
+        let stream = VideoPlaybackSource.resolve(
+            target: try XCTUnwrap(mp4Target),
+            baseURL: URL(string: "https://notes.example.com"),
+            token: "tok_ios",
+            cachedFileURL: nil
+        )
+        XCTAssertEqual(
+            stream,
+            .remoteStream(
+                URL(string: "https://notes.example.com/api/v1/resources/res_vid_1/blob")!,
+                headers: ["Authorization": "Bearer tok_ios"]
+            )
+        )
+
+        let cache = ResourceCache()
+        let testId = "res_vid_cache_\(UUID().uuidString.prefix(8))"
+        let rawURL = await cache.fileURL(for: testId)
+        try Data("ftypmp42".utf8).write(to: rawURL, options: .atomic)
+        let cachedURL = await cache.cachedVideoFileURL(for: testId, filename: "demo.mp4", mimeType: "video/mp4")
+        XCTAssertEqual(cachedURL?.pathExtension, "mp4")
+        XCTAssertEqual(
+            VideoPlaybackSource.resolve(
+                target: ResourceTarget(kind: .attachment, href: "/api/v1/resources/\(testId)/blob", filename: "demo.mp4", resourceId: testId),
+                baseURL: URL(string: "https://notes.example.com"),
+                token: "tok_ios",
+                cachedFileURL: cachedURL
+            ),
+            cachedURL.map { .localFile($0) }
+        )
+        try? FileManager.default.removeItem(at: rawURL)
+        if let cachedURL { try? FileManager.default.removeItem(at: cachedURL) }
+    }
+
+    func testVideoThumbnailCacheIsIsolatedFromAttachmentBlobs() async throws {
+        let cache = ResourceCache()
+        let testId = "res_vid_thumb_\(UUID().uuidString.prefix(8))"
+        let sampleJpeg = Data([0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10])
+        await cache.storeVideoThumbnailData(sampleJpeg, for: testId)
+
+        let cachedThumb = await cache.cachedVideoThumbnailData(for: testId)
+        XCTAssertEqual(cachedThumb, sampleJpeg)
+        // Storing a thumbnail must never pollute the raw resource blob cache.
+        let rawBlob = await cache.cachedData(for: testId)
+        XCTAssertNil(rawBlob)
+
+        let thumbURL = await cache.videoThumbnailFileURL(for: testId)
+        let target = ResourceTarget(
+            kind: .attachment,
+            href: "/api/v1/resources/\(testId)/blob",
+            filename: "demo.mp4",
+            resourceId: testId,
+            mimeType: "video/mp4"
+        )
+        let displayURL = await VideoThumbnailGenerator.shared.loadThumbnailDisplayURL(
+            target: target,
+            baseURL: URL(string: "https://notes.example.com"),
+            token: "tok_ios",
+            resourceCache: cache
+        )
+        XCTAssertEqual(displayURL, EdgeEverResourceSchemeHandler.localURL(for: "vthumb-\(testId)"))
+        try? FileManager.default.removeItem(at: thumbURL)
     }
 
     func testHydrateImageSourcesInJSONRewritesProtectedSrc() async throws {
@@ -480,6 +641,88 @@ final class MobileUIParityTests: XCTestCase {
             params: LocalMemoListParams(filter: .tagged)
         )
         XCTAssertEqual(tagged.memos.map(\.id), ["p2"])
+    }
+
+    func testResolvedDownloadFilenamePreservesOrAppendsPdfExtension() {
+        XCTAssertEqual(
+            APIClient.resolvedDownloadFilename(suggestedFilename: "report.pdf", mimeType: "application/pdf"),
+            "report.pdf"
+        )
+        XCTAssertEqual(
+            APIClient.resolvedDownloadFilename(suggestedFilename: "report", mimeType: "application/pdf; charset=utf-8"),
+            "report.pdf"
+        )
+        XCTAssertEqual(
+            APIClient.resolvedDownloadFilename(suggestedFilename: "   ", mimeType: "application/pdf"),
+            "resource.pdf"
+        )
+        XCTAssertEqual(
+            APIClient.resolvedDownloadFilename(
+                suggestedFilename: "a/b",
+                mimeType: "application/octet-stream",
+                headerDataPrefix: Data("%PDF-1.7".utf8)
+            ),
+            "a_b.pdf"
+        )
+        XCTAssertEqual(
+            APIClient.resolvedDownloadFilename(suggestedFilename: "", mimeType: "application/octet-stream"),
+            "resource.bin"
+        )
+        XCTAssertEqual(
+            APIClient.resolvedDownloadFilename(
+                suggestedFilename: "image-res_1",
+                mimeType: "application/octet-stream",
+                headerDataPrefix: Data([0xFF, 0xD8, 0xFF, 0xE0])
+            ),
+            "image-res_1.jpg"
+        )
+        XCTAssertEqual(
+            APIClient.resolvedDownloadFilename(
+                suggestedFilename: "image-res_2",
+                mimeType: "application/octet-stream",
+                headerDataPrefix: Data([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A])
+            ),
+            "image-res_2.png"
+        )
+        XCTAssertEqual(
+            APIClient.resolvedDownloadFilename(
+                suggestedFilename: "clip",
+                mimeType: "application/octet-stream",
+                headerDataPrefix: Data([0x00, 0x00, 0x00, 0x18]) + Data("ftypisom".utf8)
+            ),
+            "clip.mp4"
+        )
+    }
+
+    func testPhotoLibrarySaverClassifiesMediaAndSniffsMagicBytes() throws {
+        XCTAssertEqual(PhotoLibrarySaver.sniffedExtension(for: Data([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A])), "png")
+        XCTAssertEqual(PhotoLibrarySaver.sniffedExtension(for: Data([0xFF, 0xD8, 0xFF, 0xDB])), "jpg")
+        XCTAssertEqual(PhotoLibrarySaver.sniffedExtension(for: Data("GIF89a".utf8)), "gif")
+        XCTAssertEqual(PhotoLibrarySaver.sniffedExtension(for: Data("RIFF\u{00}\u{00}\u{00}\u{00}WEBP".utf8)), "webp")
+        XCTAssertEqual(PhotoLibrarySaver.sniffedExtension(for: Data([0x00, 0x00, 0x00, 0x18]) + Data("ftypheic".utf8)), "heic")
+        XCTAssertEqual(PhotoLibrarySaver.sniffedExtension(for: Data([0x00, 0x00, 0x00, 0x18]) + Data("ftypqt  ".utf8)), "mov")
+        XCTAssertEqual(PhotoLibrarySaver.sniffedExtension(for: Data([0x00, 0x00, 0x00, 0x18]) + Data("ftypmp42".utf8)), "mp4")
+        XCTAssertEqual(PhotoLibrarySaver.sniffedExtension(for: Data([0x1A, 0x45, 0xDF, 0xA3]) + Data("webm".utf8)), "webm")
+
+        let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        XCTAssertEqual(PhotoLibrarySaver.mediaKind(for: tempDir.appendingPathComponent("photo.jpg")), .photo)
+        XCTAssertEqual(PhotoLibrarySaver.mediaKind(for: tempDir.appendingPathComponent("note.png")), .photo)
+        XCTAssertEqual(PhotoLibrarySaver.mediaKind(for: tempDir.appendingPathComponent("clip.mp4")), .video)
+        XCTAssertEqual(PhotoLibrarySaver.mediaKind(for: tempDir.appendingPathComponent("clip.mov")), .video)
+        XCTAssertNil(PhotoLibrarySaver.mediaKind(for: tempDir.appendingPathComponent("cat.svg")))
+        XCTAssertNil(PhotoLibrarySaver.mediaKind(for: tempDir.appendingPathComponent("movie.mkv")))
+        XCTAssertNil(PhotoLibrarySaver.mediaKind(for: tempDir.appendingPathComponent("doc.pdf")))
+
+        let extensionlessPng = tempDir.appendingPathComponent("image-123")
+        try Data([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00]).write(to: extensionlessPng)
+        XCTAssertEqual(PhotoLibrarySaver.mediaKind(for: extensionlessPng), .photo)
+
+        let extensionlessMp4 = tempDir.appendingPathComponent("video-123")
+        try (Data([0x00, 0x00, 0x00, 0x18]) + Data("ftypisom".utf8)).write(to: extensionlessMp4)
+        XCTAssertEqual(PhotoLibrarySaver.mediaKind(for: extensionlessMp4), .video)
     }
 
     private func makeNotebook(id: String, parent: String?, name: String, order: Int, memoCount: Int = 0) -> Notebook {

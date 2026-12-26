@@ -1,3 +1,4 @@
+import { acknowledgeTableDraft, materializeTableChanges, queuedTableMutation } from "@/lib/table-sync";
 import {
   getMemoSyncBaseConflictDetails,
   getSyncRetryAt,
@@ -16,264 +17,58 @@ import {
   type TiptapDoc,
 } from "@edgeever/shared";
 import { api, ApiRequestError } from "@/lib/api";
-import { isDesktopResourceRuntime, mapMarkdownResourceUrls, mapTiptapResourceUrls, toApiResourceUrl } from "@/lib/desktop-resources";
-import { readEmergencyDraft } from "@/lib/emergency-draft";
 import { notebookDeleteIdsFromPayload } from "@/lib/notebook-delete";
+import { notebookUpdateFromPayload } from "@/lib/notebook-update";
 import { notifyMemoIdRemapped, notifyMemoSyncAcknowledged, notifyNotebookIdRemapped, notifySyncQueueChanged } from "@/lib/sync-events";
+import {
+  normalizeDesktopMemoPayload,
+  patchCreatedMemoResources,
+  remapStagedResourceMemoIds,
+  removeSyncedStagedResources,
+  rewriteStagedResource,
+  stagedIdsReferencedByLocalMemos,
+  stagedIdsReferencedByRenderer,
+  syncStagedResources,
+  type StagedResourceRewrite,
+} from "@/lib/desktop-sync-staged";
+import {
+  createDesktopSyncIssueDetails,
+  createDesktopSyncSummary,
+  toDesktopGlobalSyncIssue,
+  type DesktopGlobalSyncIssue,
+  type DesktopSyncPhase,
+} from "@/lib/desktop-sync-issues";
 
-type StagedResourceRewrite = { memoId: string; placeholder: string; url: string };
+export {
+  STAGED_UPLOAD_PROGRESS_EVENT,
+  getLatestStagedUploadProgress,
+  isStagedResourceReferenced,
+  normalizeDesktopMemoPayload,
+  rewriteStagedResource,
+  stagedIdsReferencedByUnsavedContent,
+  type StagedUploadProgress,
+} from "@/lib/desktop-sync-staged";
 
-export type DesktopSyncPhase =
-  | "sync_creates"
-  | "remap_created_resources"
-  | "sync_staged_resources"
-  | "sync_outbox"
-  | "read_status"
-  | "pull_remote_changes"
-  | "finalize_resource_remap";
-
-export type DesktopGlobalSyncIssue = {
-  phase: DesktopSyncPhase;
-  message: string;
-  errorCode: string | null;
-  occurredAt: string;
-};
+export {
+  createDesktopSyncDiagnosticText,
+  createDesktopSyncIssueDetails,
+  createDesktopSyncSummary,
+  discardDesktopConflicts,
+  discardDesktopMemoConflict,
+  discardDesktopSyncIssue,
+  recoverDesktopMemoUpdate,
+  retryDesktopSyncIssue,
+  type DesktopGlobalSyncIssue,
+  type DesktopSyncPhase,
+} from "@/lib/desktop-sync-issues";
 
 let lastGlobalSyncIssue: DesktopGlobalSyncIssue | null = null;
-
-const STAGED_RESOURCE_ID_CHARACTER = /[A-Za-z0-9_-]/;
-
-const stringReferencesStagedResource = (value: string, placeholder: string) => {
-  let index = value.indexOf(placeholder);
-  while (index >= 0) {
-    const nextCharacter = value[index + placeholder.length];
-    if (!nextCharacter || !STAGED_RESOURCE_ID_CHARACTER.test(nextCharacter)) return true;
-    index = value.indexOf(placeholder, index + placeholder.length);
-  }
-  return false;
-};
-
-const valueReferencesStagedResource = (value: unknown, placeholder: string): boolean => {
-  if (typeof value === "string") return stringReferencesStagedResource(value, placeholder);
-  if (Array.isArray(value)) return value.some((item) => valueReferencesStagedResource(item, placeholder));
-  if (value && typeof value === "object") {
-    return Object.values(value).some((item) => valueReferencesStagedResource(item, placeholder));
-  }
-  return false;
-};
-
-export const isStagedResourceReferenced = (payloads: unknown[], stagedId: string) => {
-  const placeholder = `edgeever-staged://${stagedId}`;
-  return payloads.some((payload) => valueReferencesStagedResource(payload, placeholder));
-};
-
-const stagedIdsReferencedByLocalMemos = async (rewrites: StagedResourceRewrite[]) => {
-  const referenced = new Set<string>();
-  for (const rewrite of rewrites) {
-    const stagedId = rewrite.placeholder.startsWith("edgeever-staged://")
-      ? rewrite.placeholder.slice("edgeever-staged://".length)
-      : rewrite.placeholder;
-    try {
-      const local = await request("memo.get", { memoId: rewrite.memoId, includeDeleted: true });
-      if (isStagedResourceReferenced([local.memo.contentJson, local.memo.contentMarkdown], stagedId)) {
-        referenced.add(stagedId);
-      }
-    } catch {
-      referenced.add(stagedId);
-    }
-  }
-  return referenced;
-};
-
-export const stagedIdsReferencedByUnsavedContent = (
-  rewrites: StagedResourceRewrite[],
-  values: unknown[],
-) => new Set(rewrites
-  .filter((rewrite) => isStagedResourceReferenced(values, rewrite.placeholder.slice("edgeever-staged://".length)))
-  .map((rewrite) => rewrite.placeholder.slice("edgeever-staged://".length)));
-
-const stagedIdsReferencedByRenderer = async (rewrites: StagedResourceRewrite[]) => {
-  if (rewrites.length === 0) return new Set<string>();
-  const memoIds = [...new Set(rewrites.map((rewrite) => rewrite.memoId))];
-  try {
-    const { localDb } = await import("@/lib/local-db");
-    const [drafts, queued] = await Promise.all([
-      localDb.drafts.bulkGet(memoIds),
-      localDb.syncQueue.where("memoId").anyOf(memoIds).toArray(),
-    ]);
-    const visibleSources = typeof document === "undefined" ? [] : [
-      ...Array.from(document.querySelectorAll("[src], [href]"), (element) => (
-        element.getAttribute("src") ?? element.getAttribute("href")
-      )),
-      ...Array.from(document.querySelectorAll("textarea"), (element) => element.value),
-    ];
-    return stagedIdsReferencedByUnsavedContent(rewrites, [
-      ...drafts,
-      ...queued.map((item) => item.payload),
-      ...memoIds.map((memoId) => readEmergencyDraft(memoId)),
-      ...visibleSources,
-    ]);
-  } catch {
-    // If drafts cannot be inspected, keep the bytes until a later sync can
-    // prove that no editor can save the old staged URL again.
-    return new Set(rewrites.map((rewrite) => rewrite.placeholder.slice("edgeever-staged://".length)));
-  }
-};
-
-const remapStagedResourceMemoIds = async (memoIdMappings: ReadonlyMap<string, string>) => {
-  if (memoIdMappings.size === 0) return;
-  // Keep sync compatible with a renderer hot-reload or an older native shell
-  // that does not expose the new remapping IPC yet.
-  await window.edgeeverDesktop?.remapStagedResourceMemoIds?.([...memoIdMappings]);
-};
-
-const syncStagedResources = async (memoIdMappings: Map<string, string>) => {
-  if (!isDesktopResourceRuntime() || (typeof navigator !== "undefined" && !navigator.onLine)) return { attempted: 0, synced: 0, failed: 0, rewrites: [] as StagedResourceRewrite[], cleanupRewrites: [] as StagedResourceRewrite[], stagedIds: [] as string[] };
-  const bridge = window.edgeeverDesktop!;
-  const [staged, aliases] = await Promise.all([
-    bridge.listStagedResources(),
-    bridge.listStagedResourceAliases?.() ?? Promise.resolve([]),
-  ]);
-  const aliasesById = new Map(aliases.map((item) => [item.id, item]));
-  const pending = await request("sync.outbox.list", { limit: 200 });
-  const pendingPayloads = pending.items.map((item) => item.payload);
-  let synced = 0;
-  let failed = 0;
-  const rewrites: StagedResourceRewrite[] = aliases.map((item) => ({
-    memoId: item.memoId,
-    placeholder: `edgeever-staged://${item.id}`,
-    url: `/api/v1/resources/${encodeURIComponent(item.resourceId)}/blob`,
-  }));
-  const cleanupRewrites: StagedResourceRewrite[] = [];
-  const stagedIds: string[] = [];
-  for (const item of staged) {
-    const existingAlias = aliasesById.get(item.id);
-    if (existingAlias) {
-      cleanupRewrites.push(rewrites.find((rewrite) => rewrite.placeholder === `edgeever-staged://${item.id}`)!);
-      stagedIds.push(item.id);
-      continue;
-    }
-    // An image can finish staging before the editor's debounced local save
-    // has queued the memo update that references it. Uploading and deleting
-    // the staged file in that gap leaves the memo with an unrecoverable
-    // edgeever-staged:// URL. Keep it durable until an outbox payload proves
-    // that the note content containing the placeholder has been saved.
-    if (!isStagedResourceReferenced(pendingPayloads, item.id)) continue;
-    try {
-      const memoId = memoIdMappings.get(item.memoId) ?? item.memoId;
-      const uploaded = await api.uploadMemoResourceParts(memoId, {
-        filename: item.name,
-        mimeType: item.type,
-        byteSize: item.size,
-        readPart: async (start, end) => new Blob([
-          await window.edgeeverDesktop!.readStagedResourcePart(item.id, start, end - start),
-        ], { type: item.type }),
-      });
-      await window.edgeeverDesktop!.sidecarRequest("resource.cache", { resource: uploaded.resource });
-      if (!bridge.recordStagedResourceAlias) throw new Error("Staged resource alias bridge is unavailable");
-      await bridge.recordStagedResourceAlias(item.id, uploaded.resource.url);
-      const rewrite = { memoId, placeholder: `edgeever-staged://${item.id}`, url: uploaded.resource.url };
-      rewrites.push(rewrite);
-      cleanupRewrites.push(rewrite);
-      stagedIds.push(item.id);
-      synced += 1;
-    } catch {
-      failed += 1;
-    }
-  }
-  try {
-    await patchCreatedMemoResources(cleanupRewrites);
-  } catch {
-    // Keep the staged files and rewritten outbox payloads recoverable. A later
-    // sync can retry the remote patch without losing the local attachment.
-    failed += cleanupRewrites.length > 0 ? 1 : 0;
-  }
-  return { attempted: staged.length, synced, failed, rewrites, cleanupRewrites, stagedIds };
-};
-
-const removeSyncedStagedResources = async (stagedIds: string[]) => {
-  for (const id of stagedIds) {
-    try {
-      await window.edgeeverDesktop!.removeStagedResource(id);
-    } catch {
-      // The uploaded resource and the local memo are already durable; a later
-      // pass can remove this harmless orphan from the staging directory.
-    }
-  }
-};
-
-export const rewriteStagedResource = (value: unknown, rewrites: StagedResourceRewrite[]): unknown => {
-  if (typeof value === "string") {
-    return rewrites.reduce((current, rewrite) => current.split(rewrite.placeholder).join(rewrite.url), value);
-  }
-  if (Array.isArray(value)) return value.map((item) => rewriteStagedResource(item, rewrites));
-  if (value && typeof value === "object") {
-    return Object.fromEntries(Object.entries(value).map(([key, item]) => [key, rewriteStagedResource(item, rewrites)]));
-  }
-  return value;
-};
-
-export const normalizeDesktopMemoPayload = (payload: Record<string, unknown>): Record<string, unknown> => ({
-  ...payload,
-  contentJson: payload.contentJson && typeof payload.contentJson === "object"
-    ? mapTiptapResourceUrls(payload.contentJson as TiptapDoc, toApiResourceUrl)
-    : payload.contentJson,
-  contentMarkdown: typeof payload.contentMarkdown === "string"
-    ? mapMarkdownResourceUrls(payload.contentMarkdown, toApiResourceUrl)
-    : payload.contentMarkdown,
-});
-
-const patchCreatedMemoResources = async (rewrites: StagedResourceRewrite[]) => {
-  const memoIds = [...new Set(rewrites.map((rewrite) => rewrite.memoId))];
-  if (memoIds.length === 0) return;
-
-  const pending = await request("sync.outbox.list", { limit: 200 });
-  const pendingUpdates = new Set(
-    pending.items
-      .filter((item) => item.kind === "memo.update")
-      .map((item) => String(item.payload.memoId ?? item.entityId)),
-  );
-
-  for (const memoId of memoIds) {
-    // A queued edit will carry the rewritten URLs through syncOutbox. Patching
-    // here as well would advance the revision and turn that edit into a false
-    // conflict, so only patch creates that have no later local edit.
-    if (pendingUpdates.has(memoId)) continue;
-
-    const remote = await api.getMemo(memoId, { includeDeleted: true });
-    const memoRewrites = rewrites.filter((rewrite) => rewrite.memoId === memoId);
-    const contentJson = rewriteStagedResource(remote.memo.contentJson, memoRewrites) as TiptapDoc;
-    const contentMarkdown = rewriteStagedResource(remote.memo.contentMarkdown, memoRewrites);
-    if (JSON.stringify(contentJson) === JSON.stringify(remote.memo.contentJson) && contentMarkdown === remote.memo.contentMarkdown) continue;
-
-    const editSession = (await api.createMemoEditSession(memoId)).editSession;
-    const updated = await api.updateMemo(memoId, {
-      expectedRevision: editSession.baseRevision,
-      expectedContentHash: editSession.baseContentHash,
-      editSessionId: editSession.id,
-      contentJson,
-      contentMarkdown: typeof contentMarkdown === "string" ? contentMarkdown : undefined,
-      title: remote.memo.title ?? "",
-      tags: remote.memo.tags,
-    });
-    await request("sync.apply", {
-      changes: [{ entityType: "memo", operation: "upsert", entityId: updated.memo.id, memo: updated.memo, notebook: null }],
-    });
-  }
-};
 
 const request = async <M extends keyof DesktopRpcResponses>(method: M, params: DesktopRpcParams[M]) => {
   const bridge = window.edgeeverDesktop;
   if (!bridge?.isAvailable) throw new Error("EdgeEver desktop bridge is unavailable");
   return bridge.sidecarRequest<DesktopRpcResponses[M]>(method, params);
 };
-
-const toDesktopGlobalSyncIssue = (phase: DesktopSyncPhase, error: unknown): DesktopGlobalSyncIssue => ({
-  phase,
-  message: error instanceof Error ? error.message : String(error),
-  errorCode: error instanceof ApiRequestError ? error.code ?? `http_${error.status}` : error instanceof TypeError ? "network_error" : null,
-  occurredAt: new Date().toISOString(),
-});
 
 const applyRemoteNotebook = async (notebook: DesktopRpcResponses["notebook.list"]["notebooks"][number]) => {
   await request("sync.apply", {
@@ -354,7 +149,40 @@ const acknowledge = async (
   remoteTemplate?: DesktopRpcResponses["template.list"]["templates"][number],
 ) => {
   if (remoteNotebook) await applyRemoteNotebook(remoteNotebook);
-  await request("sync.outbox.ack", { id: item.id, version: item.version, remoteMemo, remoteNotebook, remoteTemplate });
+  return request("sync.outbox.ack", { id: item.id, version: item.version, remoteMemo, remoteNotebook, remoteTemplate });
+};
+
+type DesktopTableAttempt = {
+  version: number;
+  draft: Parameters<typeof queuedTableMutation>[0] & { contentJson: TiptapDoc };
+};
+
+const syncMemoDeleteChunk = async (memoIds: string[], permanent: boolean) => {
+  try {
+    await api.deleteMemos({ memoIds, permanent });
+  } catch (error) {
+    if (!(error instanceof ApiRequestError) || error.status !== 400 || error.code !== "missing_memos") throw error;
+
+    // A previous attempt or another delete may already have completed some
+    // of these IDs. The server rejects the entire chunk if any are missing.
+    const remaining: string[] = [];
+    const lookupConcurrency = 8;
+    for (let offset = 0; offset < memoIds.length; offset += lookupConcurrency) {
+      const ids = memoIds.slice(offset, offset + lookupConcurrency);
+      const eligibleIds = await Promise.all(ids.map(async (memoId) => {
+        try {
+          const { memo } = await api.getMemo(memoId, { includeDeleted: permanent });
+          if (permanent && !memo.isDeleted) throw error;
+          return memoId;
+        } catch (lookupError) {
+          if (lookupError instanceof ApiRequestError && lookupError.status === 404 && lookupError.code === "not_found") return null;
+          throw lookupError;
+        }
+      }));
+      remaining.push(...eligibleIds.filter((memoId): memoId is string => memoId !== null));
+    }
+    if (remaining.length > 0) await api.deleteMemos({ memoIds: remaining, permanent });
+  }
 };
 
 const syncOutboxItem = async (item: DesktopOutboxItem, stagedRewrites: StagedResourceRewrite[]) => {
@@ -368,6 +196,7 @@ const syncOutboxItem = async (item: DesktopOutboxItem, stagedRewrites: StagedRes
     const data = await api.createMemo({
       notebookId: String(payload.notebookId),
       title: String(payload.title ?? ""),
+      contentJson: payload.contentJson as TiptapDoc | undefined,
       contentMarkdown: typeof payload.contentMarkdown === "string" ? payload.contentMarkdown : undefined,
       tags: Array.isArray(payload.tags) ? payload.tags.filter((tag): tag is string => typeof tag === "string") : [],
       createdAt: typeof payload.createdAt === "string" ? payload.createdAt : undefined,
@@ -387,6 +216,33 @@ const syncOutboxItem = async (item: DesktopOutboxItem, stagedRewrites: StagedRes
     };
     const currentBase = { revision: editSession.baseRevision, contentHash: editSession.baseContentHash };
     const expectedBase = resolveDesktopMemoSyncBase(currentBase, queuedBase);
+    if (editSession.sharedTable) {
+      const attempt = payload.tableAttempt as DesktopTableAttempt | undefined;
+      const draft = attempt?.draft ?? {
+        ...expectedBase,
+        tableBase: payload.tableBase,
+        title: String(payload.title ?? ""),
+        contentJson: payload.contentJson as TiptapDoc,
+        contentMarkdown: typeof payload.contentMarkdown === "string" ? payload.contentMarkdown : undefined,
+        tags: Array.isArray(payload.tags) ? payload.tags.filter((tag): tag is string => typeof tag === "string") : [],
+      };
+      const mutation = await queuedTableMutation(draft, editSession.id);
+      if (mutation) {
+        const { memo } = await request("memo.get", { memoId, includeDeleted: true });
+        if (!attempt) {
+          const result = await request("sync.outbox.rememberTable", { id: item.id, version: item.version, draft });
+          if (!result.remembered) return undefined;
+        }
+        try {
+          const { receipt } = await api.updateTableRecords(memoId, mutation);
+          const acknowledged = acknowledgeTableDraft(memo, draft, receipt);
+          await acknowledge(attempt ? { ...item, version: attempt.version } : item, acknowledged);
+          return acknowledged;
+        } catch (error) {
+          if (!(error instanceof ApiRequestError) || error.code !== "revision_conflict" || isMemoSyncBaseCurrent(currentBase, expectedBase)) throw error;
+        }
+      }
+    }
     let syncBase = expectedBase;
     if (!isMemoSyncBaseCurrent(currentBase, expectedBase)) {
       const remote = await api.getMemo(memoId, { includeDeleted: true });
@@ -406,8 +262,8 @@ const syncOutboxItem = async (item: DesktopOutboxItem, stagedRewrites: StagedRes
         localRevisions,
       });
       if (recovery === "ack") {
-        await acknowledge(item, remote.memo);
-        return remote.memo;
+        const result = await acknowledge(item, remote.memo);
+        return result.memo ?? remote.memo;
       }
       if (recovery !== "rebase") {
         throw new ApiRequestError(
@@ -431,8 +287,8 @@ const syncOutboxItem = async (item: DesktopOutboxItem, stagedRewrites: StagedRes
       contentMarkdown: typeof payload.contentMarkdown === "string" ? payload.contentMarkdown : undefined,
       tags: Array.isArray(payload.tags) ? payload.tags.filter((tag): tag is string => typeof tag === "string") : [],
     });
-    await acknowledge(item, data.memo);
-    return data.memo;
+    const result = await acknowledge(item, data.memo);
+    return result.memo ?? data.memo;
   }
 
   if (item.kind === "memo.delete") {
@@ -442,10 +298,18 @@ const syncOutboxItem = async (item: DesktopOutboxItem, stagedRewrites: StagedRes
   }
 
   if (item.kind === "memo.deleteBatch") {
-    await api.deleteMemos({
-      memoIds: Array.isArray(payload.memoIds) ? payload.memoIds.filter((memoId): memoId is string => typeof memoId === "string") : [],
-      permanent: Boolean(payload.permanent),
-    });
+    const ids = Array.isArray(payload.memoIds) ? payload.memoIds : [];
+    const memoIds = [...new Set(ids.flatMap((id) => typeof id === "string" ? [id.trim()] : []))];
+    if (memoIds.length === 0 || memoIds.includes("")) {
+      throw new ApiRequestError("Invalid note IDs for batch deletion.", 400, "invalid_input");
+    }
+    const permanent = Boolean(payload.permanent);
+    // The API accepts up to 100 IDs. Permanent deletes on older D1 servers
+    // also bind the workspace ID in the same SQL statement.
+    const chunkSize = permanent ? 99 : 100;
+    for (let offset = 0; offset < memoIds.length; offset += chunkSize) {
+      await syncMemoDeleteChunk(memoIds.slice(offset, offset + chunkSize), permanent);
+    }
     await acknowledge(item);
     return null;
   }
@@ -480,11 +344,7 @@ const syncOutboxItem = async (item: DesktopOutboxItem, stagedRewrites: StagedRes
   }
 
   if (item.kind === "notebook.update") {
-    const data = await api.updateNotebook(String(payload.notebookId ?? item.entityId), {
-      name: typeof payload.name === "string" ? payload.name : undefined,
-      parentId: Object.prototype.hasOwnProperty.call(payload, "parentId") ? (typeof payload.parentId === "string" ? payload.parentId : null) : undefined,
-      sortOrder: typeof payload.sortOrder === "number" ? payload.sortOrder : undefined,
-    });
+    const data = await api.updateNotebook(String(payload.notebookId ?? item.entityId), notebookUpdateFromPayload(payload));
     await acknowledge(item, undefined, data.notebook);
     return null;
   }
@@ -493,6 +353,12 @@ const syncOutboxItem = async (item: DesktopOutboxItem, stagedRewrites: StagedRes
     for (const notebookId of notebookDeleteIdsFromPayload(payload, String(payload.notebookId ?? item.entityId))) {
       await api.deleteNotebook(notebookId);
     }
+    await acknowledge(item);
+    return null;
+  }
+
+  if (item.kind === "notebook.trash") {
+    await api.trashNotebook(String(payload.notebookId ?? item.entityId));
     await acknowledge(item);
     return null;
   }
@@ -579,13 +445,21 @@ const syncOutbox = async (stagedRewrites: StagedResourceRewrite[], onlyKinds?: S
     // A local dependency has no cloud id yet. Leave the action pending until
     // its create succeeds rather than making a permanent not-found error.
     if ([item.payload.notebookId, item.payload.parentId].some((id) => typeof id === "string" && id.startsWith("nb_local_"))) continue;
-    if (item.kind !== "memo.create" && [item.entityId, item.payload.memoId].some((id) => typeof id === "string" && id.startsWith("memo_local_"))) continue;
+    if (item.kind === "notebook.trash"
+      && notebookDeleteIdsFromPayload(item.payload, item.entityId).some((id) => id.startsWith("nb_local_"))) continue;
+    // These actions target the IDs in the payload. A merge's entityId in
+    // particular is its new result, not a source dependency.
+    const memoDependencies = item.kind === "memo.merge" || item.kind === "memo.deleteBatch"
+      ? (Array.isArray(item.payload.memoIds) ? item.payload.memoIds : [])
+      : item.kind === "memo.create" ? [] : [item.entityId, item.payload.memoId];
+    if (memoDependencies.some((id) => typeof id === "string" && id.startsWith("memo_local_"))) continue;
     try {
       const result = await syncOutboxItem(item, stagedRewrites);
-      if (item.kind === "memo.create" && result && typeof result === "object" && "id" in result && typeof result.id === "string") {
+      if (result === undefined) continue;
+      if ((item.kind === "memo.create" || item.kind === "memo.merge") && result && typeof result === "object" && "id" in result && typeof result.id === "string") {
         memoIdMappings.set(item.entityId, result.id);
         // Remap the live editor and advance its cloud base as soon as the
-        // create is acknowledged. Waiting for the workspace-wide sync to end
+        // create or merge is acknowledged. Waiting for the workspace-wide sync to end
         // leaves a window where the next autosave still sends revision 0.
         notifyMemoIdRemapped(new Map([[item.entityId, result.id]]));
       }
@@ -740,16 +614,19 @@ const pullRemoteChanges = async () => {
   }
 
   let cursor = status.cursor;
-  let response: SyncChangesResponse = await api.syncChanges({ cursor, limit: 200 });
+  let response: SyncChangesResponse = await api.syncChanges({ cursor, limit: 200, tableRecords: true });
   if (hasDesktopSyncStateReset({ cursor: status.cursor, syncIdentity: status.syncIdentity }, response)) {
     await bootstrapDesktopMirror(true);
     return;
   }
   while (response.changes.length > 0) {
-    await request("sync.apply", { changes: orderDesktopSyncChanges(response.changes) });
+    const changes = await materializeTableChanges(response.changes, async (memoId) => {
+      try { return (await request("memo.get", { memoId, includeDeleted: true })).memo; } catch { return null; }
+    });
+    await request("sync.apply", { changes: orderDesktopSyncChanges(changes) });
     cursor = response.cursor;
     if (!response.hasMore) break;
-    response = await api.syncChanges({ cursor, limit: 200 });
+    response = await api.syncChanges({ cursor, limit: 200, tableRecords: true });
     if (hasDesktopSyncStateReset({ cursor, syncIdentity: status.syncIdentity }, response)) {
       await bootstrapDesktopMirror(true);
       return;
@@ -763,6 +640,7 @@ export type DesktopSyncResult = {
   synced: number;
   failed: number;
   conflicted: number;
+  paused?: boolean;
   memoIdMappings: Map<string, string>;
   syncedMemos: Map<string, DesktopRpcResponses["memo.get"]["memo"]>;
 };
@@ -806,7 +684,7 @@ export const pauseDesktopSyncForImport = async () => {
 export const syncDesktopData = () => {
   if (activeSync) return activeSync;
   if (pausedImports > 0) {
-    return Promise.resolve({ attempted: 0, synced: 0, failed: 0, conflicted: 0, memoIdMappings: new Map(), syncedMemos: new Map() });
+    return Promise.resolve({ attempted: 0, synced: 0, failed: 0, conflicted: 0, paused: true, memoIdMappings: new Map(), syncedMemos: new Map() });
   }
   activeSync = (async () => {
     const memoIdMappings = new Map<string, string>();
@@ -857,7 +735,7 @@ export const syncDesktopData = () => {
       }
       // Catch resources staged while the network sync itself was running.
       phase = "finalize_resource_remap";
-      await remapStagedResourceMemoIds(creates.memoIdMappings);
+      await remapStagedResourceMemoIds(memoIdMappings);
       lastGlobalSyncIssue = null;
       return {
         attempted: creates.attempted + outbox.attempted + stagedResources.attempted,
@@ -893,136 +771,12 @@ export const syncDesktopData = () => {
   return activeSync;
 };
 
-export const createDesktopSyncSummary = (
-  status: Pick<DesktopRpcResponses["sync.status"], "pending" | "syncing" | "conflict" | "error">,
-  globalIssue: DesktopGlobalSyncIssue | null,
-) => {
-  const error = status.error + (globalIssue ? 1 : 0);
-  return { total: status.pending + status.syncing + status.conflict + error, pending: status.pending, syncing: status.syncing, conflict: status.conflict, error };
-};
-
 export const getDesktopSyncSummary = async () => createDesktopSyncSummary(
   await request("sync.status", {}),
   lastGlobalSyncIssue,
 );
 
-export const createDesktopSyncIssueDetails = (
-  items: DesktopOutboxItem[],
-  globalIssue: DesktopGlobalSyncIssue | null,
-) => ({
-  globalIssue,
-  items: items.filter((item) => item.status === "error" || item.status === "conflict"),
-});
-
 export const getDesktopSyncIssues = async () => {
   const response = await request("sync.outbox.list", { limit: 200, includeConflicts: true });
   return createDesktopSyncIssueDetails(response.items, lastGlobalSyncIssue);
-};
-
-export const retryDesktopSyncIssue = async (item: DesktopOutboxItem) => {
-  await request("sync.outbox.retry", { id: item.id, version: item.version });
-  window.dispatchEvent(new CustomEvent("edgeever:sync-queue-changed"));
-};
-
-export const discardDesktopSyncIssue = async (item: DesktopOutboxItem) => {
-  await request("sync.outbox.discard", { id: item.id, version: item.version });
-  window.dispatchEvent(new CustomEvent("edgeever:sync-queue-changed"));
-};
-
-export const recoverDesktopMemoUpdate = async (item: DesktopOutboxItem, notebookId: string) => {
-  const result = await request("sync.outbox.recoverMemoUpdate", { id: item.id, version: item.version, notebookId });
-  window.dispatchEvent(new CustomEvent("edgeever:sync-queue-changed"));
-  return result.memo;
-};
-
-const sanitizeDesktopSyncDiagnosticError = (value: string | null | undefined) => value
-  ? value
-      .slice(0, 200)
-      .replace(/https?:\/\/[^\s)\]}]+/gi, "[redacted-url]")
-      .replace(/\b(?:memo|notebook|template|resource)_[A-Za-z0-9_-]+\b/g, "[redacted-id]")
-      .replace(/\/Users\/[^/\s]+/g, "/Users/[redacted]")
-      .replace(/\bBearer\s+[^\s,;]+/gi, "Bearer [redacted]")
-  : value;
-
-export const createDesktopSyncDiagnosticText = (items: DesktopOutboxItem[], globalIssue: DesktopGlobalSyncIssue | null = null) => JSON.stringify({
-  generatedAt: new Date().toISOString(),
-  globalIssue: globalIssue ? {
-    ...globalIssue,
-    message: sanitizeDesktopSyncDiagnosticError(globalIssue.message),
-  } : null,
-  totalItemCount: items.length,
-  includedItemCount: Math.min(items.length, 5),
-  items: items.slice(0, 5).map((item) => ({
-    kind: item.kind,
-    status: item.status,
-    attemptCount: item.attemptCount,
-    lastError: sanitizeDesktopSyncDiagnosticError(item.lastError),
-    lastErrorCode: item.lastErrorCode,
-    retryable: item.retryable,
-    nextAttemptAt: item.nextAttemptAt,
-    createdAt: item.createdAt,
-    updatedAt: item.updatedAt,
-  })),
-}, null, 2);
-
-export const discardDesktopConflicts = async () => {
-  const response = await request("sync.outbox.list", { limit: 200, includeConflicts: true });
-  const conflicts = response.items.filter((item) => item.status === "conflict");
-  let discarded = 0;
-
-  for (const item of conflicts) {
-    if (item.kind === "memo.update") {
-      // Replace the local conflicted draft with the authoritative remote memo
-      // before removing the queue item. Keep the conflict on read failures
-      // unless the server confirms that the note no longer exists.
-      let remote: Awaited<ReturnType<typeof api.getMemo>>;
-      try {
-        remote = await api.getMemo(item.entityId, { includeDeleted: true });
-      } catch (error) {
-        if (!(error instanceof ApiRequestError) || error.status !== 404) throw error;
-        // Explicit discard can resolve a conflict left behind after the note
-        // was permanently deleted and no cloud version exists to adopt.
-        await request("sync.outbox.discard", { id: item.id, version: item.version });
-        discarded += 1;
-        continue;
-      }
-      await request("sync.apply", {
-        changes: [{ entityType: "memo", operation: "upsert", entityId: remote.memo.id, memo: remote.memo, notebook: null }],
-      });
-      await request("sync.outbox.ack", { id: item.id, version: item.version, remoteMemo: remote.memo });
-    } else {
-      await request("sync.outbox.discard", { id: item.id });
-    }
-    discarded += 1;
-  }
-
-  return discarded;
-};
-
-/**
- * Discard a single note's conflicted desktop outbox item and replace the local
- * store with the authoritative cloud memo.
- */
-export const discardDesktopMemoConflict = async (memoId: string) => {
-  const remote = await api.getMemo(memoId, { includeDeleted: true });
-  await request("sync.apply", {
-    changes: [{ entityType: "memo", operation: "upsert", entityId: remote.memo.id, memo: remote.memo, notebook: null }],
-  });
-
-  const response = await request("sync.outbox.list", { limit: 200, includeConflicts: true });
-  for (const item of response.items) {
-    if (item.entityId !== memoId || item.status !== "conflict") {
-      continue;
-    }
-    if (item.kind === "memo.update") {
-      await request("sync.outbox.ack", { id: item.id, version: item.version, remoteMemo: remote.memo });
-    } else {
-      await request("sync.outbox.discard", { id: item.id });
-    }
-  }
-
-  if (typeof window !== "undefined") {
-    window.dispatchEvent(new CustomEvent("edgeever:sync-queue-changed"));
-  }
-  return remote.memo;
 };

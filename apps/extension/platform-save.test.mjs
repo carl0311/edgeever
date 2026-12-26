@@ -51,9 +51,30 @@ const harness = (options = {}) => {
       return value;
     }});
   }
-  const calls = { creates: [], uploads: [], saves: [], injections: [], feedback: [], requests: [], rejectedMessages: [], imageRules: [] };
+  const calls = { creates: [], uploads: [], saves: [], injections: [], feedback: [], requests: [], rejectedMessages: [], imageRules: [], updates: [], optionsOpened: 0 };
   let doubanImageRule=false, sspaiImageRule=false;
-  let onMessage, onClick, menuDone;
+  let onMessage, onClick;
+  const updateWaiters = [];
+  const feedbackWaiters = [];
+  const wake = (waiters) => { for (const resolve of waiters.splice(0)) resolve(); };
+  const waitForUpdate = async (before, memoId) => {
+    for (;;) {
+      if (memoId) {
+        const found = calls.updates.find(update => update.memoId === memoId);
+        if (found) return found;
+      } else if (calls.updates.length > before) {
+        return calls.updates[calls.updates.length - 1];
+      }
+      await new Promise(resolve => updateWaiters.push(resolve));
+    }
+  };
+  const waitForFeedback = async (start, predicate) => {
+    for (;;) {
+      const found = calls.feedback.find((entry, index) => index >= start && predicate(entry));
+      if (found) return found;
+      await new Promise(resolve => feedbackWaiters.push(resolve));
+    }
+  };
   const json = (value, status = 200) => Response.json(value, { status });
   const fetchMock = async (url, init) => {
     calls.requests.push(String(url));
@@ -63,11 +84,11 @@ const harness = (options = {}) => {
         options.notebookRequested?.();
         if (options.notebookGate) await options.notebookGate;
         if (options.navigateDuringNotebookLookup) currentUrl = "https://www.v2ex.com/t/1000001";
-        return json({ notebooks: [{ id: "nb_inbox", slug: "inbox" }] });
+        return json({ notebooks: options.emptyNotebooks ? [] : [{ id: "nb_inbox", slug: "inbox" }] });
       }
       if (path === "/api/v1/memos") {
         calls.creates.push(JSON.parse(init.body));
-        return json({ memo: { id: "memo_1", revision: 1, contentHash: "original" } }, 201);
+        return json({ memo: { id: `memo_${calls.creates.length}`, revision: 1, contentHash: "original" } }, 201);
       }
       if (path.endsWith("/resources")) {
         calls.uploads.push(init.body);
@@ -80,17 +101,23 @@ const harness = (options = {}) => {
       }
       throw new Error(`Unexpected instance request: ${path}`);
     }
+    if (options.downloadGate) await options.downloadGate(String(url));
     return options.failDownload || (options.requireDoubanImageRule && !doubanImageRule) || (options.requireSspaiImageRule && !sspaiImageRule) ? new Response("Forbidden", { status: 403 }) : new Response(png, { headers: { "content-type": "image/png" } });
   };
   let pageContext, selectionContext, onInstalled;
   const chrome = {
-    i18n: { getMessage: (key, substitution) => key === "saveFailedWithReason" ? `${key}: ${substitution}` : key },
+    i18n: { getMessage: (key, substitution) => options.messages?.[key] ?? (key === "saveFailedWithReason" ? `${key}: ${substitution}` : key) },
     runtime: {
       id: "extension-under-test",
       getURL: path=>`chrome-extension://extension-under-test/${path.replace(/^\/+/, '')}`,
       onInstalled: { addListener(listener) { onInstalled = listener; } }, onMessage: { addListener(listener) { onMessage = listener; } },
-      openOptionsPage: async () => {},
+      openOptionsPage: async () => { calls.optionsOpened += 1; },
       sendMessage: async (message) => {
+        if (message?.type === "clipImagesUpdated") {
+          calls.updates.push(message);
+          wake(updateWaiters);
+          return;
+        }
         if (options.spoofMessages && message.type === "pagePlatformRead") {
           for (const overrides of [{ tab: { id: 999 } }, { frameId: 3 }, { id: "other-extension" }]) {
             const fake = { ...message, result: { ok: true, clip: { ...message.result.clip, title: "Wrong sender" } } };
@@ -102,7 +129,7 @@ const harness = (options = {}) => {
         onMessage(message, { id: chrome.runtime.id, tab: { id: 7 }, frameId: 0, url: options.senderUrl || currentUrl }, () => {});
       },
     },
-    storage: { local: { get: async () => ({ instanceUrl: "https://edgeever.test", token: "test-token", notebookId: "" }) } },
+    storage: { local: { get: async () => ({ instanceUrl: "https://edgeever.test", token: options.missingConfig ? "" : "test-token", notebookId: "" }) } },
     permissions: { contains: async () => !options.denyInstance },
     declarativeNetRequest: { updateSessionRules:async update=>{
       calls.imageRules.push(update);
@@ -119,7 +146,7 @@ const harness = (options = {}) => {
       const scriptContext = target.tabId === 8 ? selectionContext : pageContext;
       if (options.denyScripting) throw new Error("Cannot access contents of the page. Missing host permission.");
       if (func) {
-        if (args[0]?.action === "toast") { if(["savingPlatformClip","savingSelection"].includes(args[0].message)) await options.feedbackGate?.(args[0].message); calls.feedback.push(args[0]); if (calls.feedback.length > 1 || args[0].kind === "error") menuDone?.(args[0]); return []; }
+        if (args[0]?.action === "toast") { if(["savingPlatformClip","savingSelection"].includes(args[0].message)) await options.feedbackGate?.(args[0].message); calls.feedback.push(args[0]); wake(feedbackWaiters); return []; }
         if (options.navigateBeforeSelectionCapture && args[0]?.mode === "selection") currentUrl = "https://example.test/new-page";
         scriptContext.__args = args;
         return [{ result: await runInContext(`(${func.toString()})(...__args)`, scriptContext) }];
@@ -129,7 +156,7 @@ const harness = (options = {}) => {
         await options.captureGate?.(target.tabId);
         runInContext(pageCaptureScript, scriptContext);
       }
-      else if (!["assets/capture-image.js", "assets/clip-feedback.js"].includes(files?.[0])) throw new Error(`Unexpected generic fallback: ${files}`);
+      else if (!["assets/capture-image.js", "assets/clip-feedback.js", "assets/region-clip.js"].includes(files?.[0])) throw new Error(`Unexpected generic fallback: ${files}`);
 
       return [];
     } },
@@ -149,21 +176,87 @@ const harness = (options = {}) => {
     delete chrome.windows;
   }
   runInContext(background, createContext({ chrome, fetch: fetchMock, URL, crypto, setTimeout:options.backgroundSetTimeout || setTimeout, clearTimeout, setInterval, clearInterval, AbortSignal, AbortController, Blob, File, FormData, Uint8Array, ArrayBuffer, Response }));
+  const settleToast = async (first, beforeUpdates, beforeFeedback) => {
+    if (first.kind === "error" || options.waitForImages === false) return first;
+    const memoId = first.clip?.memoId;
+    const update = await waitForUpdate(beforeUpdates, memoId);
+    if (update.message === first.message) return first;
+    return (await waitForFeedback(beforeFeedback, entry => entry !== first && entry.message === update.message && entry.clip?.memoId === update.memoId)) ?? first;
+  };
   return {
     installed: () => onInstalled({ reason: "install" }),
     document: window.document,
     calls,
-    toolbar: () => new Promise((resolve) => onMessage({ type: "captureCurrentPage" }, { id: chrome.runtime.id }, resolve)),
+    waitForImages: waitForUpdate,
+    toolbar: async () => {
+      const beforeUpdates = calls.updates.length;
+      const response = await new Promise((resolve) => onMessage({ type: "captureCurrentPage" }, { id: chrome.runtime.id }, resolve));
+      if (response?.ok && options.waitForImages !== false) await waitForUpdate(beforeUpdates, response.clip?.memoId);
+      return response;
+    },
     mode: () => new Promise((resolve) => onMessage({ type: "getCurrentPageCaptureMode" }, { id: chrome.runtime.id }, resolve)),
-    menu: () => new Promise((resolve) => { menuDone = resolve; onClick({ menuItemId: `save-${platform}`, pageUrl, frameId: 0 }, { id: 7, url: pageUrl }); }),
-    selectionMenu: () => new Promise((resolve) => {
-      menuDone = resolve;
+    message: async (message, sender = { id: chrome.runtime.id, tab: { id: 7 }, frameId: 0, url: pageUrl }) => {
+      const beforeUpdates = calls.updates.length;
+      const response = await new Promise(resolve => {
+        if (!onMessage(message, sender, resolve)) resolve({ ignored: true });
+      });
+      if (response?.ok && message?.type === "saveRegionClip" && options.waitForImages !== false) await waitForUpdate(beforeUpdates, response.clip?.memoId);
+      return response;
+    },
+    menu: async () => {
+      const beforeUpdates = calls.updates.length;
+      const beforeFeedback = calls.feedback.length;
+      onClick({ menuItemId: `save-${platform}`, pageUrl, frameId: 0 }, { id: 7, url: pageUrl });
+      const first = await waitForFeedback(beforeFeedback, entry => entry.kind === "error" || entry.kind === "success");
+      return settleToast(first, beforeUpdates, beforeFeedback);
+    },
+    selectionMenu: async () => {
+      const beforeUpdates = calls.updates.length;
+      const beforeFeedback = calls.feedback.length;
       const selectedWindow = options.selectionWindow;
       const tabUrl=options.selectionTabUrl?.() || selectedWindow.location.href;
       onClick({ menuItemId: "save-selection", pageUrl: tabUrl, frameUrl: selectedWindow.location.href, frameId: options.selectionFrameId || 0, selectionText: selectedWindow.getSelection().toString() }, { id: 8, url: tabUrl, title: selectedWindow.document.title });
-    }),
+      const first = await waitForFeedback(beforeFeedback, entry => entry.kind === "error" || entry.kind === "success");
+      return settleToast(first, beforeUpdates, beforeFeedback);
+    },
   };
 };
+
+test("starting the region picker only injects its explicit script and writes nothing", async () => {
+  const h = harness();
+  expect(await h.message({ type: "startRegionClip" })).toMatchObject({ ok: true });
+  expect(h.calls.injections).toEqual([{ target: { tabId: 7, frameIds: [0] }, files: ["assets/region-clip.js"] }]);
+  expect(h.calls.requests).toHaveLength(0);
+  const denied = harness({ denyScripting: true });
+  expect(await denied.message({ type: "startRegionClip" })).toMatchObject({ ok: false, message: "pageAccessDenied" });
+  expect(denied.calls.requests).toHaveLength(0);
+});
+
+test("a selected region uses the memo and image-localization pipeline without whole-page capture", async () => {
+  const h = harness();
+  const page = { title: "Selected section", url: urls["hacker-news"], markdown: "## Chosen\n\nOnly this paragraph.\n\n![Selected](https://example.test/photo.png)", kind: "region" };
+  expect(await h.message({ type: "saveRegionClip", page })).toMatchObject({ ok: true });
+  expect(h.calls.creates).toHaveLength(1);
+  expect(h.calls.creates[0].notebookId).toBe("nb_inbox");
+  expect(h.calls.creates[0].contentMarkdown).toContain("Only this paragraph.");
+  expect(h.calls.uploads).toHaveLength(1);
+  expect(h.calls.saves[0].contentMarkdown).toContain("/api/v1/resources/res_1/blob");
+  expect(h.calls.injections.some(call => call.files?.includes("assets/capture.js"))).toBe(false);
+});
+
+for (const failure of ["wrong-frame", "no-tab", "wrong-extension", "changed-url", "empty", "not-region"]) test(`region ${failure} cannot create a note`, async () => {
+  const h = harness();
+  const page = { title: "Selected", url: urls["hacker-news"], markdown: "Chosen content", kind: "region" };
+  const sender = { id: "extension-under-test", tab: { id: 7 }, frameId: 0, url: page.url };
+  if (failure === "wrong-frame") sender.frameId = 1;
+  if (failure === "no-tab") delete sender.tab;
+  if (failure === "wrong-extension") sender.id = "another-extension";
+  if (failure === "changed-url") page.url += "&different=1";
+  if (failure === "empty") page.markdown = "   ";
+  if (failure === "not-region") page.kind = "page";
+  expect(await h.message({ type: "saveRegionClip", page }, sender)).toMatchObject({ ok: false });
+  expect(h.calls.creates).toHaveLength(0);
+});
 
 test("Android without desktop menu/window APIs can initialize and save from the popup", async () => {
   const h = harness({ withoutDesktopApis: true });
@@ -223,9 +316,27 @@ for (const platform of Object.keys(urls)) {
   });
 }
 
+test("toolbar returns after the note is saved while images continue in the background", async () => {
+  let releaseImages;
+  const imageGate = new Promise(resolve => { releaseImages = resolve; });
+  const h = harness({ platform: "wechat", waitForImages: false, downloadGate: async () => { await imageGate; } });
+  const response = await h.toolbar();
+  expect(response).toMatchObject({ ok: true, message: "savedImagesInBackground" });
+  expect(h.calls.creates).toHaveLength(1);
+  expect(h.calls.uploads).toHaveLength(0);
+  expect(h.calls.saves).toHaveLength(0);
+  expect(h.calls.updates).toHaveLength(0);
+  releaseImages();
+  const update = await h.waitForImages(0, response.clip.memoId);
+  expect(update).toMatchObject({ memoId: response.clip.memoId, message: "platformSavedWithImages", embedded: 21, total: 21 });
+  expect(h.calls.uploads).toHaveLength(21);
+  expect(h.calls.saves).toHaveLength(1);
+});
+
 for(const action of ['toolbar','menu']) test(`Douban ${action} keeps paragraphs and archives all images after installing its own request rule`,async()=>{
   const h=harness({platform:'douban',requireDoubanImageRule:true});
   const response=await h[action]();
+  expect(response.clip).toEqual({ memoId: "memo_1", notebookId: "nb_inbox", tags: h.calls.creates[0].tags, instanceUrl: "https://edgeever.test" });
   if(action === 'toolbar') expect(response.ok).toBe(true);
   else expect(response.kind).toBe('success');
   expect(h.calls.creates).toHaveLength(1);expect(h.calls.uploads).toHaveLength(6);expect(h.calls.saves).toHaveLength(1);
@@ -247,7 +358,8 @@ for(const action of ['toolbar','menu']) test(`Douban ${action} keeps paragraphs 
 
 test('Douban rule failure preserves one note and reports incomplete archival',async()=>{
   const h=harness({platform:'douban',requireDoubanImageRule:true,denyImageRule:true});
-  expect(await h.toolbar()).toEqual({ok:true,message:'platformImagesPartial'});
+  expect(await h.toolbar()).toMatchObject({ok:true,message:'savedImagesInBackground'});
+  expect(h.calls.updates.at(-1)?.message).toBe('platformImagesPartial');
   expect(h.calls.creates).toHaveLength(1);expect(h.calls.uploads).toHaveLength(0);expect(h.calls.saves).toHaveLength(0);expect(h.calls.imageRules).toHaveLength(1);
 });
 
@@ -282,7 +394,7 @@ for(const action of ['toolbar','menu']) test(`Juejin ${action} saves the complet
     expect(table?.content.map(row=>row.content.map(text))).toEqual(expected);
     expect(memo.contentMarkdown).not.toContain('复制代码');
   }
-  expect(h.calls.saves[0].contentMarkdown).toContain('/api/v1/resources/res_2/blob');
+  expect(h.calls.saves[0].contentMarkdown.match(/\/api\/v1\/resources\/res_\d+\/blob/g)).toHaveLength(2);
 });
 
 for(const action of ['toolbar','menu']) test(`Sspai ${action} retains article updates and archives their images without changing publication time`,async()=>{
@@ -296,7 +408,8 @@ for(const action of ['toolbar','menu']) test(`Sspai ${action} retains article up
   expect(memo.contentMarkdown.match(/中国大陆推出睡眠呼吸暂停迹象提示功能/g)).toHaveLength(1);
   expect(h.calls.uploads).toHaveLength(10);
   expect(h.calls.saves[0].contentMarkdown).toContain('> **中国大陆推出睡眠呼吸暂停迹象提示功能**');
-  expect(h.calls.saves[0].contentMarkdown).toContain('> ![](/api/v1/resources/res_10/blob)');
+  expect(h.calls.saves[0].contentMarkdown).toMatch(/> !\[\]\(\/api\/v1\/resources\/res_\d+\/blob\)/);
+  expect(h.calls.saves[0].contentMarkdown.match(/\/api\/v1\/resources\/res_\d+\/blob/g)).toHaveLength(10);
 });
 
 for(const action of ['toolbar','menu']) test(`WeChat ${action} cleans publisher promotions before archiving body images`,async()=>{
@@ -322,6 +435,54 @@ test("a new platform toolbar still saves a valid selection instead of its full a
   expect(h.calls.creates[0].tags).toEqual(["web-clip"]);
   expect(h.calls.creates[0].contentMarkdown).toContain("Only this passage");
   expect(h.calls.creates[0].contentMarkdown).not.toContain("环境不好");
+});
+
+for(const [fixture,imageCount] of [["wechat-pictures",5],["wechat-pictures-ten",10],["wechat-pictures-no-heading",6]]) {
+  for(const entry of ["toolbar","menu"]) test(`WeChat ${fixture} ${entry} saves every original picture through the existing attachment pipeline`,async()=>{
+    const doc=createDocument(readFileSync(new URL(`./fixtures/platforms/${fixture}.html`,import.meta.url),'utf8'));
+    const pageUrl=doc.querySelector('meta[property="og:url"]').getAttribute('content');
+    const declared=JSON.parse(doc.querySelector('#wechat-picture-state').textContent);
+    const h=harness({platform:'wechat',fixture,pageUrl,prepare:(_doc,window)=>{window.cgiDataNew=declared;}});
+    const result=await h[entry]();expect(entry==='toolbar' ? result.ok : result.kind).toBe(entry==='toolbar' ? true : 'success');
+    expect(h.calls.creates).toHaveLength(1);expect(h.calls.creates[0].title).toBe(doc.querySelector('.rich_media_title')?.textContent || doc.querySelector('meta[property="og:title"]').getAttribute('content'));
+    expect(h.calls.creates[0].tags).toEqual(['web-clip','wechat']);
+    expect(h.calls.uploads).toHaveLength(imageCount);expect(h.calls.saves).toHaveLength(1);
+    const markdown=h.calls.saves[0].contentMarkdown;
+    const archived=[...markdown.matchAll(/!\[[^\]]*\]\(([^)]+)\)/g)].map(m=>m[1]);
+    expect(archived).toHaveLength(imageCount);
+    expect(archived.every(url=>/^\/api\/v1\/resources\/res_\d+\/blob$/.test(url))).toBe(true);
+    expect(new Set(archived).size).toBe(imageCount);
+    expect(markdown).not.toContain('收录于推荐合集');expect(markdown).not.toContain('account-avatar.png');
+  });
+}
+
+test("WeChat reads the full declared gallery rather than the site's twenty-picture preview",async()=>{
+  const h=harness({platform:'wechat',fixture:'wechat-pictures',pageUrl:'https://mp.weixin.qq.com/s/FXFDv4PbDrq3ueGLVWU0-A',prepare:(doc,window)=>{
+    const data=JSON.parse(doc.querySelector('#wechat-picture-state').textContent);
+    data.picture_page_info_list=Array.from({length:21},(_,i)=>({cdn_url:`https://example.test/gallery/${i}.png`}));
+    window.cgiDataNew=data;window.picture_page_info_list=data.picture_page_info_list.slice(0,20);
+  }});
+  expect((await h.toolbar()).ok).toBe(true);expect(h.calls.uploads).toHaveLength(21);
+});
+
+test("WeChat malformed picture state fails before creating a note",async()=>{
+  for(const data of [undefined,{picture_page_info_list:[]},{link:urls.wechat,picture_page_info_list:[{cdn_url:'https://example.test/first.png'},{}]}]) {
+    const h=harness({platform:'wechat',fixture:'wechat-pictures',pageUrl:'https://mp.weixin.qq.com/s/FXFDv4PbDrq3ueGLVWU0-A',prepare:(_doc,window)=>{window.cgiDataNew=data;}});
+    expect((await h.toolbar()).ok).toBe(false);expect(h.calls.creates).toHaveLength(0);expect(h.calls.uploads).toHaveLength(0);
+  }
+});
+
+test("WeChat conflicting declared aliases fail before saving, while matching aliases still archive the gallery",async()=>{
+  const pageUrl='https://mp.weixin.qq.com/s?__biz=MzA%3D%3D&mid=123&idx=1&sn=abc';
+  for(const conflict of [false,true]) {
+    const h=harness({platform:'wechat',fixture:'wechat-pictures',pageUrl,prepare:(doc,window)=>{
+      const data=JSON.parse(doc.querySelector('#wechat-picture-state').textContent);
+      if(conflict)data.link=urls.wechat;window.cgiDataNew=data;
+    }});
+    const result=await h.toolbar();expect(result.ok).toBe(!conflict);
+    expect(h.calls.creates).toHaveLength(conflict ? 0 : 1);expect(h.calls.uploads).toHaveLength(conflict ? 0 : 5);
+    if(conflict)expect(result.message).toBe('platformPageChanged');
+  }
 });
 
 test("Xiaoyuzhou saves the current client route using MAIN-world props while bootstrap JSON stays old", async () => {
@@ -351,7 +512,8 @@ test("request, extension, tab and frame correlation reject unrelated responses",
 for (const failure of ["failDownload", "failUpload", "failRewrite", "editConflict"]) {
   test(`${failure}: keeps the saved body, reports external images, and never creates twice`, async () => {
     const h = harness({ platform: "xiaoyuzhou", [failure]: true });
-    expect(await h.toolbar()).toEqual({ ok: true, message: "platformImagesPartial" });
+    expect(await h.toolbar()).toMatchObject({ ok: true, message: "savedImagesInBackground" });
+    expect(h.calls.updates.at(-1)?.message).toBe("platformImagesPartial");
     expect(h.calls.creates).toHaveLength(1);
     expect(h.calls.saves).toHaveLength(0);
     expect(h.calls.creates[0].contentMarkdown).toContain("xyzcdn.net");
@@ -363,10 +525,11 @@ test("images beyond the limit count towards partial status after 30 successful u
     const body = doc.querySelector(".topic_content");
     body.innerHTML += Array.from({ length: 32 }, (_, i) => `<img src="https://images.test/${i}.png">`).join("");
   } });
-  expect(await h.toolbar()).toEqual({ ok: true, message: "platformImagesPartial" });
+  expect(await h.toolbar()).toMatchObject({ ok: true, message: "savedImagesInBackground" });
+  expect(h.calls.updates.at(-1)?.message).toBe("platformImagesPartial");
   expect(h.calls.uploads).toHaveLength(30);
   expect(h.calls.creates).toHaveLength(1);
-  expect(h.calls.saves[0].contentMarkdown).toContain("/api/v1/resources/res_1/blob");
+  expect(h.calls.saves[0].contentMarkdown.match(/\/api\/v1\/resources\/res_\d+\/blob/g)).toHaveLength(30);
   expect(h.calls.saves[0].contentMarkdown).toContain("https://images.test/31.png");
 });
 
@@ -376,7 +539,8 @@ test("no Show Notes is a successful, explicitly qualified note", async () => {
     const state = doc.querySelector("#__NEXT_DATA__"); const data = JSON.parse(state.textContent);
     data.props.pageProps.episode.shownotes = ""; state.textContent = JSON.stringify(data);
   } });
-  expect(await h.toolbar()).toEqual({ ok: true, message: "platformSavedWithImages platformNoShowNotes" });
+  expect(await h.toolbar()).toMatchObject({ ok: true, message: "savedImagesInBackground platformNoShowNotes" });
+  expect(h.calls.updates.at(-1)?.message).toBe("platformSavedWithImages platformNoShowNotes");
   expect(h.calls.creates[0].contentMarkdown).toContain("platformNoShowNotes");
 });
 
@@ -402,6 +566,19 @@ for (const [option, message] of [["denyInstance", "instancePermissionRequired"],
   });
 }
 
+test("menu feedback opens settings by error code even when translations are identical", async () => {
+  const messages = {
+    completePluginConfiguration: "Check your settings",
+    instancePermissionRequired: "Check your settings",
+    noAvailableNotebooks: "Check your settings",
+  };
+  for (const option of ["missingConfig", "denyInstance", "emptyNotebooks"]) {
+    const h = harness({ [option]: true, messages });
+    expect(await h.menu()).toMatchObject({ kind: "error", message: "Check your settings" });
+    expect(h.calls.optionsOpened).toBe(option === "emptyNotebooks" ? 0 : 1);
+    expect(h.calls.creates).toHaveLength(0);
+  }
+});
 
 for (const navigate of [false, true]) test(`a stale sender URL after SPA navigation ${navigate ? "still cancels real navigation" : "does not reject the current post"}`, async () => {
   const h = harness({ platform: "linkedin", senderUrl: "https://www.linkedin.com/posts/previous-activity-123-test", navigateDuringNotebookLookup: navigate });
@@ -675,14 +852,14 @@ test('Substack article identity survives missing body and refuses a paywall-only
 
 for(const [platform,pageUrl] of [['medium-article','https://scottbatson.dev/what-should-programmers-do-while-the-ai-writes-code-a2ce2e6de88e'],['substack-article','https://www.oneusefulthing.org/p/the-dot-and-the-swarm']]) {
  for(const failure of ['failDownload','failUpload','failRewrite']) test(`${platform}: ${failure} keeps one note and reports incomplete image archival`,async()=>{
-  const h=harness({platform,pageUrl,[failure]:true});expect(await h.toolbar()).toEqual({ok:true,message:'platformImagesPartial'});expect(h.calls.creates).toHaveLength(1);
+  const h=harness({platform,pageUrl,[failure]:true});expect(await h.toolbar()).toMatchObject({ok:true,message:'savedImagesInBackground'});expect(h.calls.updates.at(-1)?.message).toBe('platformImagesPartial');expect(h.calls.creates).toHaveLength(1);
  });
 }
 
 for(const failure of ['failDownload','failUpload','failRewrite']) test(`generic toolbar and selection report ${failure} instead of complete image archival`,async()=>{
  const html='<title>Article</title><article><p>Saved article content with enough text for the normal page extraction path and an embedded image.</p><img src="https://example.test/photo.png"></article>';
  const generic=harness({platform:'v2ex',pageUrl:'https://example.test/article',[failure]:true,prepare:doc=>{doc.documentElement.innerHTML=createDocument(html).documentElement.innerHTML;}});
- expect(await generic.toolbar()).toEqual({ok:true,message:'platformImagesPartial'});expect(generic.calls.creates).toHaveLength(1);
+ expect(await generic.toolbar()).toMatchObject({ok:true,message:'savedImagesInBackground'});expect(generic.calls.updates.at(-1)?.message).toBe('platformImagesPartial');expect(generic.calls.creates).toHaveLength(1);
  const selectionWindow=createWindow(html,'https://example.test/article');
  selectionWindow.getSelection=()=>({rangeCount:1,toString:()=> 'Selected article',getRangeAt:()=>({cloneContents:()=>{const f=selectionWindow.document.createDocumentFragment();f.appendChild(selectionWindow.document.querySelector('article').cloneNode(true));return f;}})});
  const selection=harness({selectionWindow,[failure]:true});
@@ -861,4 +1038,42 @@ test('Jike Web detail expands its selected card before verifying the full public
  button.addEventListener('click',()=>{text.innerHTML=full;button.remove();notify();});
  }});
  expect((await h.toolbar()).ok).toBe(true);expect(h.calls.creates).toHaveLength(1);expect(h.calls.creates[0].contentMarkdown).toContain('《斯坦福大学人生设计课》');
+});
+
+const discourseUrl = "https://forum.example.test/community/t/a-topic/123/7";
+for (const missingFirst of [false, true]) {
+  test(`Discourse toolbar archives mounted posts and images (missing first post: ${missingFirst})`, async () => {
+    const h = harness({
+      platform: "discourse", pageUrl: discourseUrl,
+      prepare: doc => {
+        const first = doc.querySelector("#post_1").parentElement;
+        if (missingFirst) first.remove();
+        else doc.querySelector(".post-stream").appendChild(first);
+      },
+    });
+    expect(await h.mode()).toEqual({ kind: "page", platform: "Discourse" });
+    expect(await h.toolbar()).toMatchObject({ ok: true });
+    expect(h.calls.creates).toHaveLength(1);
+    const [memo] = h.calls.creates;
+    expect(memo.title).toBe("Forum topic");
+    expect(memo.tags).toEqual(["web-clip", "discourse"]);
+    expect(memo.contentMarkdown).toContain("discourseLoadedPosts");
+    expect(memo.contentMarkdown.includes("Original post")).toBe(!missingFirst);
+    expect(memo.contentMarkdown.match(/^### #\d+/gm)).toEqual(missingFirst ? ["### #7"] : ["### #1", "### #7"]);
+    expect(memo.contentMarkdown).toContain("bob");
+    expect(memo.contentMarkdown).toContain("Later reply :discourse: inline");
+    expect(memo.contentMarkdown).toContain(":bookmark:");
+    expect(memo.contentMarkdown).toContain("Quoted text");
+    expect(memo.contentMarkdown).not.toMatch(/avatar\.png|logo\.png|bookmark\.png/);
+    expect(memo.contentMarkdown).toContain("![Diagram]");
+    expect(memo.contentMarkdown).not.toMatch(/Duplicate reply|Hidden reply|Reply controls/);
+    expect(h.calls.uploads).toHaveLength(1);
+    expect(h.calls.saves[0].contentMarkdown).toContain("/api/v1/resources/");
+  });
+}
+
+test("Discourse branding alone leaves the ordinary page route active", async () => {
+  const h = harness({platform: "discourse", pageUrl: "https://forum.example.test/latest",
+    prepare: doc => doc.querySelector(".post-stream").remove()});
+  expect(await h.mode()).toEqual({kind: "page"});
 });

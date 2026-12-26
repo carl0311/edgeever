@@ -35,7 +35,7 @@ function fixture(options = {}) {
   });
   registerCompanionRoutes(app, { isDemoMode: () => options.demo ?? false,
     loadModel: options.loadModel ?? (async () => ({ modelId: "test-model" })),
-    loadCredentials: options.loadCredentials ?? options.loadModel, stream: options.stream });
+    loadCredentials: options.loadCredentials ?? options.loadModel, resolveModel: options.resolveModel, stream: options.stream });
   const request = (path, method = "GET", body, headers = {}) => app.request(`/api/v1/companion/${path}`, {
     method, headers: { "Content-Type": "application/json", ...headers }, ...(body === undefined ? {} : { body: JSON.stringify(body) }),
   }, { storage });
@@ -95,6 +95,40 @@ describe("companion turn context", () => {
       message: "给这张图加一个评估节点",
       focus: { memoId: "memo_1", notebookId: "nb_demo_features", title: "RAG 原理", diagramKind: "mind-map" },
     }))).toContain("editable mind-map");
+    const independentDiagram = companionUserContent(input({
+      message: "帮我生成一个AI大模型的思维导图。",
+      focus: { memoId: "memo_distill", title: "大模型蒸馏流程图", diagramKind: "flowchart" },
+    }));
+    expect(independentDiagram).toContain("did not refer to the note open in the editor");
+    expect(independentDiagram).toContain("帮我生成一个AI大模型的思维导图。");
+    expect(independentDiagram).not.toContain("memo_distill");
+    expect(independentDiagram).not.toContain("大模型蒸馏流程图");
+    expect(independentDiagram).not.toContain("Call get_diagram");
+    const referredDiagram = companionUserContent(input({
+      message: "根据这篇生成思维导图",
+      focus: { memoId: "memo_distill", title: "大模型蒸馏流程图", diagramKind: "flowchart" },
+    }));
+    expect(referredDiagram).toContain("[note:memo_distill]");
+    expect(referredDiagram).toContain("Call get_diagram");
+    expect(referredDiagram).not.toContain("did not refer to the note open in the editor");
+    const attachedDiagram = companionUserContent(input({
+      message: "帮我生成一个AI大模型的思维导图。",
+      focus: {
+        memoId: "memo_distill", title: "大模型蒸馏流程图",
+        contentMarkdown: "教师模型、软标签、学生模型。",
+      },
+    }));
+    expect(attachedDiagram).toContain("教师模型、软标签、学生模型。");
+    expect(attachedDiagram).toContain("[note:memo_distill]");
+    for (const message of ["生成思维导图", "生成一个思维导图", "整理成思维导图", "把这个做成思维导图", "画一个流程图"]) {
+      const fromOpenNote = companionUserContent(input({
+        message,
+        focus: { memoId: "memo_distill", title: "大模型蒸馏流程图", diagramKind: "flowchart" },
+      }));
+      expect(fromOpenNote, message).toContain("[note:memo_distill]");
+      expect(fromOpenNote, message).toContain("大模型蒸馏流程图");
+      expect(fromOpenNote, message).not.toContain("did not refer to the note open in the editor");
+    }
     expect(companionUserContent(input({
       message: "整理这些",
       mentions: [{ type: "notebook", id: "nb_study", title: "学习资料" }],
@@ -383,6 +417,30 @@ describe("companion client-direct HTTP contracts", () => {
     loadCredentials: async () => credentials,
   });
 
+  test("discovery prepare asks for the reply in the requested interface language", async () => {
+    const replyLanguage = async (query) => {
+      const setup = fixture({ loadCredentials: async () => credentials });
+      setup.sqlite.query("INSERT INTO notebooks(id, name, workspace_id) VALUES ('nb_ideas', 'Ideas', ?)").run(scope.workspaceId);
+      await createMemoRecord(setup.db, scope.workspaceId, {
+        notebookId: "nb_ideas", title: "Idea A", contentMarkdown: "First unedited thought", tags: [],
+      }, { actorType: "user", actorId: scope.ownerId }, scope.ownerId);
+      expect((await setup.request("discovery/settings", "PUT", { enabled: true, version: 0 })).status).toBe(200);
+      const response = await setup.request(`discovery/check/prepare${query}`, "POST");
+      expect(response.status).toBe(200);
+      const body = await response.json();
+      expect(body.quiet).toBe(false);
+      return body.instructions.match(/Reply in ([A-Za-z ]+)\./)?.[1];
+    };
+    expect(await replyLanguage("?locale=ja")).toBe("Japanese");
+    expect(await replyLanguage("?locale=pl")).toBe("Polish");
+    expect(await replyLanguage("?locale=ru")).toBe("Russian");
+    expect(await replyLanguage("?locale=zh-CN")).toBe("Simplified Chinese");
+    expect(await replyLanguage("?locale=en-US")).toBe("English");
+    // A missing or unknown locale keeps the previous English default.
+    expect(await replyLanguage("")).toBe("English");
+    expect(await replyLanguage("?locale=it")).toBe("English");
+  });
+
   test("prepare returns model credentials and does not invoke the proxy stream", async () => {
     let streamed = 0;
     const { request } = fixture({
@@ -434,6 +492,118 @@ describe("companion client-direct HTTP contracts", () => {
     expect((await getCompanionTurn(setup.db, scope, payload.id)).status).toBe("completed");
   });
 
+  test("new and resumed turns use the default model's companion output budget (#652)", async () => {
+    const budgets = { generationMaxOutputTokens: 16000, tagSuggestionMaxOutputTokens: null, companionMaxOutputTokens: 9000 };
+    let lookups = 0;
+    const setup = fixture({ resolveModel: async () => { lookups++; return { credentials, outputBudgets: budgets }; } });
+    const payload = input({ message: "翻译这篇笔记", allowNotes: true });
+    const prepared = await setup.request("turns/prepare", "POST", payload);
+    expect(prepared.status).toBe(200);
+    const preparedBody = await prepared.json();
+    expect(preparedBody).toMatchObject({ modelId: "direct-model", maxOutputTokens: 9000 });
+    expect(Object.keys(preparedBody)).not.toContain("outputBudgets");
+    await setup.request(`turns/${payload.id}/tools`, "POST", {
+      name: "ask_user_question",
+      input: { questions: [{ id: "language", prompt: "翻译成哪种语言？", inputType: "single_select", options: [{ id: "en", label: "English" }] }] },
+      response: "", process: "",
+    });
+    await setup.request(`turns/${payload.id}/complete`, "POST", { response: "", status: "interrupted" });
+    const resumed = await setup.request(`turns/${payload.id}/resume/prepare`, "POST", { answers: [{ questionId: "language", optionIds: ["en"] }] });
+    expect(resumed.status).toBe(200);
+    expect(await resumed.json()).toMatchObject({ maxOutputTokens: 9000 });
+    expect(lookups).toBe(2);
+
+    const fallback = fixture({ loadCredentials: async () => credentials });
+    const unset = await fallback.request("turns/prepare", "POST", input({ allowNotes: true }));
+    expect((await unset.json()).maxOutputTokens).toBe(2048);
+  });
+
+  test("a failed turn saves a reply clipped to the per-turn limit and rejects anything longer (#652)", async () => {
+    const setup = fixture({ loadCredentials: async () => credentials });
+    const payload = input({ allowNotes: false });
+    expect((await setup.request("turns/prepare", "POST", payload)).status).toBe(200);
+    expect((await setup.request(`turns/${payload.id}/checkpoint`, "POST", { response: "x".repeat(16001) })).status).toBe(400);
+    const completed = await setup.request(`turns/${payload.id}/complete`, "POST", { response: "x".repeat(16000), status: "failed" });
+    expect(completed.status).toBe(200);
+    expect((await completed.json()).turn).toMatchObject({ status: "failed" });
+    expect((await getCompanionTurn(setup.db, scope, payload.id)).response).toHaveLength(16000);
+  });
+
+  test("Chinese reply and process at their character limits still save and close the turn over HTTP (#652)", async () => {
+    const { streamDirectCompanion } = await import("../../../packages/client/src/companion-direct-stream.ts");
+    const setup = fixture({ loadCredentials: async () => credentials });
+    const payload = input({ allowNotes: false, message: "写一篇很长的中文回复" });
+
+    // The over-long body the maintainer measured is rejected by the request size limit.
+    const probe = input({ allowNotes: false });
+    expect((await setup.request("turns/prepare", "POST", probe)).status).toBe(200);
+    expect((await setup.request(`turns/${probe.id}/complete`, "POST", {
+      response: "答".repeat(16000), process: "过".repeat(32000), status: "failed",
+    })).status).toBe(413);
+    expect((await setup.request(`turns/${probe.id}/complete`, "POST", { response: "", status: "failed" })).status).toBe(200);
+
+    const preparedResponse = await setup.request("turns/prepare", "POST", payload);
+    expect(preparedResponse.status).toBe(200);
+    const prepared = await preparedResponse.json();
+    // A turn that already accumulated 32,000 characters of Chinese process text.
+    prepared.turn.process = `${"旧".repeat(16000)}${"新".repeat(16000)}`;
+    const chunks = Array.from({ length: 170 }, () => "答".repeat(100));
+    const statuses = [];
+    const events = [];
+    const post = async (path, body) => {
+      const response = await setup.request(path, "POST", body);
+      statuses.push(`${path.split("/").at(-1)} ${response.status}`);
+      if (!response.ok) throw new Error(`HTTP ${response.status}`);
+      return response.json();
+    };
+    await streamDirectCompanion(prepared, {
+      fetch: async () => new Response(
+        `${chunks.map((text) => `data: ${JSON.stringify({ choices: [{ delta: { content: text } }] })}\n\n`).join("")}data: [DONE]\n\n`,
+        { headers: { "content-type": "text/event-stream" } },
+      ),
+      onEvent: (event) => events.push(event),
+      executeTool: async () => { throw new Error("must not execute tools"); },
+      checkpoint: async (body) => { await post(`turns/${payload.id}/checkpoint`, body); },
+      complete: (body) => post(`turns/${payload.id}/complete`, body),
+    });
+
+    expect(statuses.length).toBeGreaterThan(1);
+    expect(statuses.every((status) => status.endsWith(" 200"))).toBe(true);
+    expect(statuses.at(-1)).toBe("complete 200");
+    expect(events.at(-1)).toMatchObject({ type: "error", code: "companion_response_too_long" });
+    const stored = await getCompanionTurn(setup.db, scope, payload.id);
+    expect(stored.status).toBe("failed");
+    expect(stored.response).toBe("答".repeat(16000));
+    expect(stored.process_text.endsWith("新".repeat(16000))).toBe(true);
+    expect(stored.process_text.startsWith("…")).toBe(true);
+  });
+
+  test("resume clears answered questions so the resumed turn can complete (#637)", async () => {
+    const setup = fixture({ loadCredentials: async () => credentials });
+    const payload = input({ message: "翻译这篇笔记", allowNotes: true });
+    expect((await setup.request("turns/prepare", "POST", payload)).status).toBe(200);
+    const asked = await setup.request(`turns/${payload.id}/tools`, "POST", {
+      name: "ask_user_question",
+      input: { questions: [{ id: "language", prompt: "翻译成哪种语言？", inputType: "single_select", options: [{ id: "en", label: "English" }] }] },
+      response: "", process: "",
+    });
+    const askedBody = await asked.json();
+    expect(askedBody.pause).toBe(true);
+    expect((await setup.request(`turns/${payload.id}/complete`, "POST", { response: "", status: "interrupted" })).status).toBe(200);
+    expect((await setup.request(`turns/${payload.id}/resume/prepare`, "POST", {})).status).toBe(400);
+
+    const resumed = await setup.request(`turns/${payload.id}/resume/prepare`, "POST", {
+      answers: [{ questionId: "language", optionIds: ["en"] }],
+    });
+    expect(resumed.status).toBe(200);
+    const prepared = await resumed.json();
+    expect(prepared.turn.questions).toEqual([]);
+    expect(prepared.messages.at(-1).content).toContain("\"optionIds\":[\"en\"]");
+
+    const completed = await setup.request(`turns/${payload.id}/complete`, "POST", { response: "Translated note.", status: "completed" });
+    expect((await completed.json()).turn).toMatchObject({ status: "completed", questions: [], response: "Translated note." });
+  });
+
 });
 
 describe("actual AI SDK companion runtime", () => {
@@ -457,6 +627,8 @@ describe("actual AI SDK companion runtime", () => {
     expect(COMPANION_INSTRUCTIONS).toContain("chart-pie-donut-plain-text");
     expect(COMPANION_INSTRUCTIONS).toContain("思维导图");
     expect(COMPANION_INSTRUCTIONS).toContain("架构图/architecture diagram means kind=architecture");
+    expect(COMPANION_INSTRUCTIONS).toContain("does not refer to the open note");
+    expect(COMPANION_INSTRUCTIONS).toContain("build it only from the requested topic");
     expect(COMPANION_INSTRUCTIONS).toContain("update_diagram");
     expect(COMPANION_INSTRUCTIONS).toContain("这篇");
     expect(COMPANION_INSTRUCTIONS).not.toContain("You cannot create or edit diagrams");
@@ -473,6 +645,9 @@ describe("actual AI SDK companion runtime", () => {
     expect(COMPANION_INSTRUCTIONS).toContain("You can delete empty notebooks with delete_notebook");
     expect(COMPANION_INSTRUCTIONS).toContain("Ordinary notebook deletion is not emptying the trash");
     expect(COMPANION_INSTRUCTIONS).toContain("delete note templates");
+    expect(COMPANION_INSTRUCTIONS).toContain("list_memo_resources");
+    expect(COMPANION_INSTRUCTIONS).toContain("including when the note body is empty");
+    expect(COMPANION_INSTRUCTIONS).toContain("cite attachment filenames");
   });
 
   test("the real tool loop applies tag writes immediately without a confirmation card", async () => {
@@ -491,7 +666,7 @@ describe("actual AI SDK companion runtime", () => {
     const result = await streamCompanion({ db, context, scope, input: input({ id: row.id, threadId: row.thread_id, allowNotes: true }), model,
       memories: [], history: [], revision: 0, signal: new AbortController().signal, sources: [], assertActive: async () => {} });
     expect(await result.text).toBe("Tagged.");
-    expect(model.doStreamCalls[0].tools.map(t => t.name).sort()).toEqual([...COMPANION_MCP_TOOLS.map(t => t.name), "ask_user_question", "todo_write"].sort());
+    expect(model.doStreamCalls[0].tools.map(t => t.name).sort()).toEqual([...COMPANION_MCP_TOOLS.map(t => t.name), "ask_user_question", "todo_write", "transcribe_resource"].sort());
     expect((await getMemoDetail(db, scope.workspaceId, notes[0].id)).tags).toEqual(["existing", "idea"]);
     await complete();
     expect(await listCompanionActions(db, scope)).toEqual([]);
@@ -563,7 +738,7 @@ describe("actual AI SDK companion runtime", () => {
       revision: 0, signal: new AbortController().signal, sources, assertActive: async () => {} });
     expect(await result.text).toBe("Found your note");
     expect(model.doStreamCalls).toHaveLength(4);
-    expect(model.doStreamCalls[0].tools.map(tool => tool.name).sort()).toEqual([...COMPANION_MCP_TOOLS.map(t => t.name), "ask_user_question", "todo_write"].sort());
+    expect(model.doStreamCalls[0].tools.map(tool => tool.name).sort()).toEqual([...COMPANION_MCP_TOOLS.map(t => t.name), "ask_user_question", "todo_write", "transcribe_resource"].sort());
     expect(sources.map(source => source.id)).toEqual(["mine"]);
     const prompt = JSON.stringify(model.doStreamCalls.at(-1).prompt);
     expect(prompt).toContain("Memo not found");

@@ -1,5 +1,20 @@
+import { mergeAiRequestHeaders } from "./ai-request-headers";
+import type { AiOutputBudgetMode } from "./ai-model-capabilities";
+import { createClientUuid } from "./client-id";
 import type { AiAttachmentInput } from "./schemas";
 import type { AiProvider } from "./types";
+
+export {
+  AI_REQUEST_HEADER_LIMITS,
+  mergeAiRequestHeaders,
+  normalizeAiRequestHeaders,
+  parseAiRequestHeaders,
+  validateAiRequestHeaders,
+} from "./ai-request-headers";
+export type {
+  AiRequestHeaderValidationIssue,
+  AiRequestHeaderValidationResult,
+} from "./ai-request-headers";
 
 export type AiGenerationResultBoundary = Readonly<{
   start: string;
@@ -10,15 +25,28 @@ export type AiDirectTarget = {
   provider: AiProvider;
   baseUrl: string;
   modelId: string;
+  requestHeaders?: Record<string, string>;
 };
 
 export type AiPreparedGeneration = AiDirectTarget & {
   apiKey: string;
   system: string;
   prompt: string;
-  maxOutputTokens: number;
+  /** `null` asks the client to send no output limit (only for clients that opted in). */
+  maxOutputTokens: number | null;
   resultBoundary: AiGenerationResultBoundary;
+  /** How the budget was chosen (#652); absent from older instances. */
+  outputBudget?: { mode: AiOutputBudgetMode; outputLimit: number | null; inputFits: boolean | null };
+  /**
+   * Where the client reports limits for this model. `configVersion` is the provider configuration
+   * the limits were read for; a report for any other version is rejected.
+   */
+  capabilityTarget?: AiModelCapabilityTarget;
+  /** True when the instance has no fresh limits, so the client should read them from the provider. */
+  detectCapabilities?: boolean;
 };
+
+export type AiModelCapabilityTarget = { providerConfigId: string; modelConfigId: string; configVersion: string };
 
 export type AiPreparedTextGeneration = AiDirectTarget & {
   apiKey: string;
@@ -39,7 +67,7 @@ export const aiDirectTargetKey = (target: AiDirectTarget) =>
 export const AI_GENERATION_MAX_OUTPUT_TOKENS = 4096;
 
 export const createAiGenerationResultBoundary = (): AiGenerationResultBoundary => {
-  const token = crypto.randomUUID().replaceAll("-", "");
+  const token = createClientUuid().replaceAll("-", "");
   return {
     start: `<edgeever-result-${token}>`,
     end: `</edgeever-result-${token}>`,
@@ -147,18 +175,94 @@ export const createAiGenerationStreamNormalizer = (resultBoundary: AiGenerationR
     finish() {
       if (boundaryFinished) return "";
       if (!boundaryStarted) return normalizeAiGenerationText(pending, resultBoundary);
+      // The end marker can still be in the retained tail when the stream ends.
+      if (pending.includes(resultBoundary.end)) boundaryFinished = true;
       removeOpeningLine();
       resolveMarkdownWrapper(true);
       return stripClosingWrapper(pending.replaceAll(resultBoundary.end, "")).trimEnd();
+    },
+    /**
+     * The result opened with the request's start marker but never reached the end marker,
+     * so it was cut off even if the provider or gateway reported a normal stop (#652).
+     */
+    isUnterminated() {
+      return boundaryStarted && !boundaryFinished;
+    },
+    /** The end marker arrived, so the result is known to be whole (#652). */
+    isComplete() {
+      return boundaryFinished;
     },
   };
 };
 
 export const redactAiProviderError = (value: string) =>
-  value.replace(/Bearer\s+\S+/gi, "Bearer [redacted]")
-    .replace(/x-api-key["'\s:=]+[^\s"']+/gi, "x-api-key [redacted]")
-    .replace(/x-goog-api-key["'\s:=]+[^\s"']+/gi, "x-goog-api-key [redacted]")
+  // The token class stops at quotes and closing brackets so redacted bodies stay readable.
+  // Credential-shaped tokens (sk-…, AIza…) are redacted even without a header prefix,
+  // since provider auth failures echo them bare (e.g. "Incorrect API key provided: sk-…").
+  value.replace(/Bearer\s+[^\s"'})\]]+/gi, "Bearer [redacted]")
+    .replace(/x-api-key["'\s:=]+[^\s"'})\]]+/gi, "x-api-key [redacted]")
+    .replace(/x-goog-api-key["'\s:=]+[^\s"'})\]]+/gi, "x-goog-api-key [redacted]")
+    .replace(/sk-[A-Za-z0-9_-]{16,}/gi, "[redacted]")
+    .replace(/AIza[0-9A-Za-z_-]{30,}/g, "[redacted]")
     .slice(0, 1000);
+
+const aiGatewayMessageKeys = ["message", "detail", "description"] as const;
+
+const pickAiGatewayErrorMessage = (value: unknown, depth: number): string | null => {
+  if (depth > 3) return null;
+  if (typeof value === "string") return value.trim() || null;
+  if (!value || typeof value !== "object") return null;
+  const record = value as Record<string, unknown>;
+  for (const key of aiGatewayMessageKeys) {
+    if (typeof record[key] === "string" && (record[key] as string).trim()) return record[key] as string;
+  }
+  if ("error" in record) return pickAiGatewayErrorMessage(record.error, depth + 1);
+  return null;
+};
+
+const parseAiGatewayErrorBody = (body: string) => {
+  try {
+    return JSON.parse(body) as unknown;
+  } catch {
+    return null;
+  }
+};
+
+/**
+ * The gateway's own error message inside a failed response body, credential-redacted and
+ * capped, or null when the body carries nothing usable. Powers describeAiProviderHttpFailure
+ * and falls back to the redacted raw body so settings and direct-request errors keep context.
+ */
+export const aiGatewayFailureMessage = (body: string) => {
+  const trimmed = body.trim();
+  const parsed = trimmed ? parseAiGatewayErrorBody(trimmed) : null;
+  return redactAiProviderError(parsed === null ? trimmed : pickAiGatewayErrorMessage(parsed, 0) ?? trimmed) || null;
+};
+
+/**
+ * Only the structured gateway-authored message extracted from a JSON error body,
+ * credential-redacted and capped, or null for plain-text and message-less bodies.
+ * Companion chat diagnostics use this variant so raw response bodies (HTML proxy
+ * pages, JSON debug payloads with upstream URLs) never cross the UI boundary.
+ */
+export const aiGatewayExtractedFailureMessage = (body: string) => {
+  const trimmed = body.trim();
+  const parsed = trimmed ? parseAiGatewayErrorBody(trimmed) : null;
+  const message = parsed === null ? null : pickAiGatewayErrorMessage(parsed, 0);
+  return message ? redactAiProviderError(message) || null : null;
+};
+
+/**
+ * Turns a failed gateway response body into a user-facing detail string. Gateways ahead of
+ * Anthropic-compatible endpoints (e.g. New API / One API) answer errors such as
+ * `{"error":{"message":"分组 svip 下模型 xx 无可用渠道"}}` on HTTP 503; surfacing only the
+ * status code hides the actionable reason. Falls back to the redacted raw body, and never
+ * returns credentials that appeared in the response.
+ */
+export const describeAiProviderHttpFailure = (status: number, body: string) => {
+  const detail = aiGatewayFailureMessage(body);
+  return detail ? `HTTP ${status}: ${detail}` : `The AI provider responded with HTTP ${status}.`;
+};
 
 export type AiDirectProviderRequest = {
   url: string;
@@ -204,16 +308,17 @@ export const buildAiDirectProviderRequest = (
     }
     return {
       url: `${baseUrl}/messages`,
-      headers: {
+      headers: mergeAiRequestHeaders({
         "content-type": "application/json",
         accept: "text/event-stream",
         "x-api-key": prepared.apiKey,
         "anthropic-version": "2023-06-01",
         "anthropic-dangerous-direct-browser-access": "true",
-      },
+      }, prepared.requestHeaders),
       body: JSON.stringify({
         model: prepared.modelId,
-        max_tokens: prepared.maxOutputTokens,
+        // Anthropic requires max_tokens; instances never send null for it, keep a safe default.
+        max_tokens: prepared.maxOutputTokens ?? AI_GENERATION_MAX_OUTPUT_TOKENS,
         stream: true,
         system: prepared.system,
         messages: [{ role: "user", content }],
@@ -229,15 +334,15 @@ export const buildAiDirectProviderRequest = (
     }
     return {
       url: `${baseUrl}/models/${encodeURIComponent(modelId)}:streamGenerateContent?alt=sse`,
-      headers: {
+      headers: mergeAiRequestHeaders({
         "content-type": "application/json",
         accept: "text/event-stream",
         "x-goog-api-key": prepared.apiKey,
-      },
+      }, prepared.requestHeaders),
       body: JSON.stringify({
         system_instruction: { parts: [{ text: prepared.system }] },
         contents: [{ role: "user", parts }],
-        generationConfig: { maxOutputTokens: prepared.maxOutputTokens },
+        ...(prepared.maxOutputTokens === null ? {} : { generationConfig: { maxOutputTokens: prepared.maxOutputTokens } }),
       }),
     };
   }
@@ -262,14 +367,14 @@ export const buildAiDirectProviderRequest = (
   }
   return {
     url: `${baseUrl}/chat/completions`,
-    headers: {
+    headers: mergeAiRequestHeaders({
       "content-type": "application/json",
       accept: "text/event-stream",
       authorization: `Bearer ${prepared.apiKey}`,
-    },
+    }, prepared.requestHeaders),
     body: JSON.stringify({
       model: prepared.modelId,
-      max_tokens: prepared.maxOutputTokens,
+      ...(prepared.maxOutputTokens === null ? {} : { max_tokens: prepared.maxOutputTokens }),
       stream: true,
       messages: [
         { role: "system", content: prepared.system },
@@ -288,7 +393,10 @@ export const extractAiDirectStreamDelta = (provider: AiProvider, payload: unknow
     const usage = record.usage && typeof record.usage === "object" ? record.usage as Record<string, unknown> : null;
     return {
       text: typeof delta?.text === "string" ? delta.text : "",
-      finishReason: typeof record.stop_reason === "string" ? record.stop_reason : undefined,
+      // Streaming sends the stop reason in message_delta's `delta.stop_reason`.
+      finishReason: typeof delta?.stop_reason === "string"
+        ? delta.stop_reason
+        : typeof record.stop_reason === "string" ? record.stop_reason : undefined,
       inputTokens: typeof usage?.input_tokens === "number" ? usage.input_tokens : undefined,
       outputTokens: typeof usage?.output_tokens === "number" ? usage.output_tokens : undefined,
     };
@@ -332,3 +440,56 @@ export const extractAiDirectStreamDelta = (provider: AiProvider, payload: unknow
     outputTokens: typeof usage?.completion_tokens === "number" ? usage.completion_tokens : undefined,
   };
 };
+
+/** Why a streamed AI draft must not replace the original text (#652). */
+export type AiDraftIncompleteReason = "truncated" | "stopped" | "interrupted";
+
+/**
+ * The state of one streamed draft. The draft may replace the original only after the stream
+ * reported a finish that was not truncated and no error. Text that arrived before an error, a
+ * dropped connection or a stop stays usable for copy and append, but never for replace.
+ */
+export type AiDraftCompletion = Readonly<{
+  finished: boolean;
+  truncated: boolean;
+  failed: boolean;
+  stopped: boolean;
+  /** Parts (1-based) of a long run that kept their source text; any part makes the draft incomplete. */
+  incompleteParts: readonly number[];
+}>;
+
+export const startAiDraftCompletion = (): AiDraftCompletion => ({ finished: false, truncated: false, failed: false, stopped: false, incompleteParts: [] });
+
+export const trackAiDraftEvent = (
+  state: AiDraftCompletion,
+  event: { type: string; truncated?: boolean; incompleteParts?: readonly number[] },
+): AiDraftCompletion => {
+  if (event.type === "finish") {
+    const incompleteParts = event.incompleteParts ?? [];
+    return {
+      ...state,
+      finished: true,
+      truncated: state.truncated || event.truncated === true || incompleteParts.length > 0,
+      incompleteParts,
+    };
+  }
+  if (event.type === "error") return { ...state, failed: true };
+  return state;
+};
+
+/** The request threw or the stream ended without finishing. */
+export const failAiDraftCompletion = (state: AiDraftCompletion): AiDraftCompletion => ({ ...state, failed: true });
+
+export const stopAiDraftCompletion = (state: AiDraftCompletion): AiDraftCompletion => ({ ...state, stopped: true });
+
+/** `null` only for a draft that finished cleanly; while streaming it reads as interrupted. */
+export const aiDraftIncompleteReason = (state: AiDraftCompletion): AiDraftIncompleteReason | null => {
+  if (state.stopped) return "stopped";
+  if (state.truncated) return "truncated";
+  if (state.failed || !state.finished) return "interrupted";
+  return null;
+};
+
+/** "3、7" or "3, 7": the parts of a long run that kept their source text, for a notice (#652). */
+export const formatAiPartList = (parts: readonly number[], locale: string) =>
+  parts.join(/^(zh|ja)/i.test(locale) ? "、" : ", ");

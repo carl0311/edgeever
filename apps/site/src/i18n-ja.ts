@@ -1,10 +1,10 @@
 export const jaSiteTagline =
-  "AI ネイティブ知識ベース、瞬時マルチデバイス同期＆ネイティブ MCP を備えた Evernote / Obsidian 代替ツール。Cloudflare 無料運用または Docker 自前運用";
+  "AI ネイティブノートアプリ、瞬時マルチデバイス同期＆ネイティブ MCP を備えた Notion / Obsidian / Evernote 代替ツール。Cloudflare 無料運用または Docker 自前運用";
 
 export const jaSiteCopy = {
   layout: {
     defaultDescription:
-      "EdgeEver はオープンソースで AI ネイティブな、セルフホスト型のノートと知識ベースです。クラシックな三ペイン（ツリー階層・ノート一覧・エディタ）の高い作業効率を活かしつつ、ローカル ACP Agent 連携、伴走サイドバー、図解ノート、マルチ端末同期を備え、macOS、Windows、Linux、iOS、Android、ブラウザ Clipper に対応。Cloudflare の無料枠または Docker で同じアプリを動かせます。",
+      "EdgeEver はオープンソースで AI ネイティブな、Notion・Obsidian・Evernote の代替となるセルフホスト型ノート＆知識ベースです。クラシックな三ペイン（ツリー階層・ノート一覧・エディタ）の高い作業効率を活かしつつ、多次元テーブル、ローカル ACP Agent 連携、伴走サイドバー、図解ノート、マルチ端末同期を備え、macOS、Windows、Linux、iOS、Android、ブラウザ Clipper に対応。Cloudflare の無料枠または Docker で同じアプリを動かせます。",
     defaultTitle: `EdgeEver - ${jaSiteTagline}`,
     imageAlt: "EdgeEver ノートアプリのスクリーンショット",
     ogLocale: "ja_JP",
@@ -18,10 +18,13 @@ export const jaSiteCopy = {
     dockerDeploy: "Docker",
     selfHostedAlternative: "Evernote 代替",
     migration: "Evernote から移行",
+    noteMigration: "ノート移行ガイド",
     evernoteMigration: "Evernote から移行",
     memosMigration: "Memos から移行",
     notionMigration: "Notion から移行",
     flomoMigration: "Flomo から移行",
+    bestPractices: "実機デモ",
+    pluginDocs: "プラグイン API ドキュメント",
     advancedPlay: "AI Agent の使い方",
     blog: "ブログ",
     backToBlog: "ブログ一覧へ",
@@ -45,6 +48,8 @@ export const jaSiteCopy = {
     clipper: "Web Clipper",
     windows: "Windows",
     linux: "Linux",
+    migrationTitle: "他社ノートからの移行",
+    migrationSubtitle: "Evernote、Obsidian、Joplinの直接取り込みやNotion、flomoの移行に対応",
     imageAlt: "EdgeEver のプレビュー",
     badgeText:
       "💡 対応: macOS、Windows、Linux、iOS、Android、Web Clipper · ネイティブ MCP & ACP 連携 · Cloudflare 無料枠と Docker",
@@ -54,6 +59,7 @@ export const jaSiteCopy = {
     heading: "セルフホストの知識管理と AI のために作り直した",
     subheading:
       "広告、端末数の制限、高いサブスクはやめましょう。速さ、開放性、自分で守れるプライバシーを前提にしています。",
+    showcaseCta: "20 の実機デモとベストプラクティスを見る",
     card1: {
       badge: "クラシック UI",
       title: "三ペインはそのまま、より軽く速く",
@@ -113,8 +119,8 @@ export const jaSiteCopy = {
     },
   },
   marquee: {
-    title: "全プラットフォーム、柔軟な導入、AI 連携",
-    subtitle: "macOS、ネイティブ iOS / Android から Docker 自前運用、発信向けコピー、Remote MCP まで。",
+    title: "ネイティブ設計、柔軟な導入、AI 連携エコシステム",
+    subtitle: "ローカル SQLite 同期や ACP / Remote MCP 連携から Docker 自前運用、発信向け整形まで。",
     items: [
       {
         tag: "macOS Desktop",
@@ -265,10 +271,16 @@ export const jaSiteCopy = {
         cta: "導入ガイドを読む",
       },
       {
-        title: "Evernote から移行する",
-        summary: "EdgeEver MCP、evernote-backup、ENEX 取り込みで、古いライブラリを自前インスタンスへ。",
-        href: "/blog/evernote-migration-guide",
+        title: "サードパーティ製ノートの移行",
+        summary: "Evernote・Obsidian・Notion・SiYuan・flomo・Joplin・Word（.docx）・Markdown・CSV / XLSX をワンクリックでネイティブ移行、または AI Agent (MCP) で Memos 等を移行。",
+        href: "/blog/note-migration-guide",
         cta: "移行ガイドを読む",
+      },
+      {
+        title: "20 の実機デモとベストプラクティス",
+        summary: "三ペイン執筆、マルチチャネル取り込み、AI 図解・多次元テーブル、ローカル ACP 連携、ポスター作成の実機例。",
+        href: "/guides/best-practices",
+        cta: "実機デモを見る",
       },
       {
         title: "AI Agent の応用",

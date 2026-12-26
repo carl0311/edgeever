@@ -1,6 +1,6 @@
 import { Database } from "bun:sqlite";
 import { existsSync, mkdirSync, readFileSync, rmSync } from "node:fs";
-import { resolve, sep } from "node:path";
+import { basename, resolve, sep } from "node:path";
 import { spawnSync } from "node:child_process";
 import { createLocalDevelopmentSession } from "./local-dev-auth.mjs";
 
@@ -97,7 +97,7 @@ export const findLocalD1DatabasePaths = (statePath = LOCAL_DEV_STATE_PATH) => {
   const directory = resolve(statePath, "v3/d1/miniflare-D1DatabaseObject");
   if (!existsSync(directory)) return [];
   return Array.from(new Bun.Glob("*.sqlite").scanSync({ cwd: directory, absolute: true }))
-    .filter((path) => !path.endsWith("/metadata.sqlite"))
+    .filter((path) => basename(path) !== "metadata.sqlite")
     .sort();
 };
 
@@ -156,7 +156,11 @@ const runLocalMigrations = (profile) => {
     ],
     {
       cwd: resolve("."),
-      env: { ...process.env, EDGE_EVER_INSTANCE: "" },
+      env: {
+        ...process.env,
+        EDGE_EVER_INSTANCE: "",
+        EDGE_EVER_LOCAL_DEMO_SEED: String(profile.demoSeed),
+      },
       stdio: "inherit",
     },
   );
@@ -188,7 +192,10 @@ const runProfileApi = (profile) => {
   assertChildSucceeded(result);
 };
 
-const runProfileWeb = (profile) => {
+const runProfileWeb = async (profile) => {
+  // Browsers reconnect as soon as Vite listens. Keep the Web port closed until
+  // the worker can answer the first session request after a cold start.
+  await waitForLocalApi();
   const result = spawnSync(process.execPath, ["run", "dev:web"], {
     cwd: resolve("."),
     env: {
@@ -381,7 +388,7 @@ const main = async () => {
   } else if (command === "api") {
     runProfileApi(profile);
   } else if (command === "web") {
-    runProfileWeb(profile);
+    await runProfileWeb(profile);
   } else if (command === "ready") {
     await waitForLocalApi();
     const session = profile.bootstrapAi ? await createProfileSession(profile) : null;

@@ -55,6 +55,103 @@ test("WeChat keeps its account, author, declared cover and lazy image URLs while
   expect(result.clip.publishedAt).toEqual({value:"2025-02-22T23:02:00",precision:"datetime"});
 });
 
+const picturePost = (name = "wechat-pictures") => {
+  const doc=fixture(name), data=JSON.parse(doc.querySelector('#wechat-picture-state').textContent);
+  const url=doc.querySelector('meta[property="og:url"]').getAttribute('content');
+  const state={pageUrl:url,url:data.link,pictures:data.picture_page_info_list.map(p=>p.cdn_url)};
+  return {doc,url,state};
+};
+
+for(const [name,count,account] of [["wechat-pictures",5,"Geo优化局"],["wechat-pictures-ten",10,"七点互动"]]) {
+  test(`WeChat ${name}: clips the complete declared gallery in order, not just the first rendered image`,()=>{
+    const {doc,url,state}=picturePost(name),original=doc.documentElement.outerHTML;
+    expect(doc.querySelectorAll('#img_list img')).toHaveLength(1);
+    const result=readArticle(doc,url,"公众号",state);
+    expect(result.ok).toBe(true);
+    expect(result.clip.title).toBe(doc.querySelector('.rich_media_title').textContent);
+    expect(result.clip.markdown).toContain(`公众号: ${account}`);
+    const images=[...result.clip.markdown.matchAll(/!\[[^\]]*\]\(([^)]+)\)/g)].map(m=>m[1]);
+    expect(images).toHaveLength(count);expect(images).toEqual(state.pictures);
+    expect(result.clip.markdown).toContain(doc.querySelector('#js_image_desc').textContent.slice(0,30));
+    for(const noise of [result.clip.title,"收录于推荐合集","喜欢作者","外围互动提示","不保存的留言","account-avatar.png"]) expect(result.clip.markdown).not.toContain(noise);
+    expect(result.clip.markdown).not.toContain(doc.querySelector('meta[property="og:image"]').getAttribute('content'));
+    expect(isPlatformClip(result.clip,platformTarget(url))).toBe(true);
+    expect(doc.documentElement.outerHTML).toBe(original);
+  });
+}
+
+test("WeChat picture posts can contain only images and omit unavailable metadata or hidden descriptions",()=>{
+  for(const mode of ['empty','missing','hidden']) {
+    const {doc,url,state}=picturePost(),description=doc.querySelector('#js_image_desc');
+    if(mode==='empty') description.textContent='';
+    if(mode==='missing') description.remove();
+    if(mode==='hidden') description.setAttribute('hidden','');
+    doc.querySelector('#js_wx_follow_nickname').remove();doc.querySelector('#publish_time').remove();
+    const result=readArticle(doc,url,"公众号",state);
+    expect(result.ok).toBe(true);expect(result.clip.author).toBeUndefined();expect(result.clip.publishedAt).toBeUndefined();
+    expect(result.clip.markdown.match(/!\[/g)).toHaveLength(5);
+    expect(result.clip.markdown).not.toContain('最近做GEO');expect(result.clip.markdown).not.toContain('公众号:');
+  }
+});
+
+test("WeChat's heading-free six-picture post uses its source title and keeps the authored first line",()=>{
+  const {doc,url,state}=picturePost('wechat-pictures-no-heading'),original=doc.documentElement.outerHTML;
+  expect(doc.querySelector('.rich_media_title')).toBeFalsy();
+  const result=readArticle(doc,url,'公众号',state);expect(result.ok).toBe(true);
+  expect(result.clip.title).toBe('Codex做GEO，真的夯爆了');
+  expect(result.clip.markdown).toContain('Codex做GEO，真的夯爆了');
+  expect(result.clip.markdown).toContain('团队其实早就想做GEO了');
+  expect([...result.clip.markdown.matchAll(/!\[[^\]]*\]\(([^)]+)\)/g)].map(m=>m[1])).toEqual(state.pictures);
+  expect(state.pictures).toHaveLength(6);expect(isPlatformClip(result.clip,platformTarget(url))).toBe(true);
+  expect(doc.documentElement.outerHTML).toBe(original);
+});
+
+test("WeChat picture titles use page metadata when the visual heading is unavailable, without inventing a default",()=>{
+  const {doc,url,state}=picturePost(),heading=doc.querySelector('.rich_media_title');
+  heading.setAttribute('hidden','');
+  expect(readArticle(doc,url,'公众号',state).clip.title).toBe(heading.textContent);
+  heading.remove();doc.querySelector('meta[property="og:title"]').setAttribute('content','  ');
+  const title=doc.createElement('title');title.textContent='Page-provided picture title';doc.head.appendChild(title);
+  expect(readArticle(doc,url,'公众号',state).clip.title).toBe('Page-provided picture title');
+  title.remove();expect(readArticle(doc,url,'公众号',state)).toEqual({ok:false,reason:'unreadable'});
+});
+
+test("WeChat's hydrated carousel replaces its hidden first-image placeholder",()=>{
+  const {doc,url,state}=picturePost(),gallery=doc.querySelector('.img_swiper_area'),initial=doc.querySelector('#img_list');
+  const placeholder=doc.createElement('div');placeholder.id='img_swiper_placeholder';placeholder.setAttribute('aria-hidden','true');
+  gallery.appendChild(placeholder);placeholder.appendChild(initial);
+  const live=doc.createElement('div');live.id='page_top_area';live.innerHTML='<div class="share_media" role="img" aria-label="插图"><img src="https://example.test/rendered-preview.png"></div>';
+  gallery.appendChild(live);
+  const result=readArticle(doc,url,'公众号',state);expect(result.ok).toBe(true);
+  expect(result.clip.markdown.match(/!\[/g)).toHaveLength(5);expect(result.clip.markdown).not.toContain('rendered-preview.png');
+});
+
+test("WeChat picture posts reject incomplete or unsafe galleries and stale source snapshots",()=>{
+  const {doc,url,state}=picturePost();
+  for(const invalid of [undefined,null,{}, {...state,pictures:[]},{...state,pictures:[state.pictures[0],null]},{...state,pictures:[state.pictures[0],'javascript:alert(1)']}]) {
+    expect(readArticle(doc,url,"公众号",invalid)).toEqual({ok:false,reason:"incomplete"});
+  }
+  for(const invalid of [{...state,pageUrl:urls.wechat},{...state,url:urls.wechat}]) expect(readArticle(doc,url,"公众号",invalid)).toEqual({ok:false,reason:"changed"});
+});
+
+test("WeChat picture identity checks compare the page and snapshot even when the source URL is an alias",()=>{
+  const query='https://mp.weixin.qq.com/s?__biz=MzA%3D%3D&mid=123&idx=1&sn=abc';
+  const {doc,url,state}=picturePost(),declared=doc.querySelector('meta[property="og:url"]');
+  const aliased={...state,pageUrl:query};
+  expect(readArticle(doc,query,'公众号',aliased).ok).toBe(true);
+  expect(readArticle(doc,query,'公众号',{...aliased,url:urls.wechat})).toEqual({ok:false,reason:'changed'});
+  declared.setAttribute('content',query);
+  expect(readArticle(doc,url,'公众号',{...state,url:query}).ok).toBe(true);
+  expect(readArticle(doc,url,'公众号',{...state,url:query.replace('mid=123','mid=456')})).toEqual({ok:false,reason:'changed'});
+});
+
+test("WeChat hidden picture-post layouts cannot be restored from page state",()=>{
+  for(const selector of ['#js_content','#js_image_content','.img_swiper_area','#img_list']) {
+    const {doc,url,state}=picturePost();doc.querySelector(selector).setAttribute('hidden','');
+    expect(readArticle(doc,url,"公众号",state)).toEqual({ok:false,reason:"unreadable"});
+  }
+});
+
 test("Sspai retains its update as a quote with displayed time, bold title and complete body after the original article",()=>{
   const doc=fixture("sspai"),original=doc.body.outerHTML,result=read("sspai",doc);
   expect(result.ok).toBe(true);
@@ -525,4 +622,33 @@ test('Jike Web mobile mentions already containing @ match the same public post t
  const d=fixture('jike-web-detail');
  for(const mention of d.querySelectorAll('[class*="_mentionUser_"]'))mention.textContent='@'+mention.textContent.trim();
  const r=readJike(d,jikeWebUrl);expect(r.ok).toBe(true);expect(r.clip.markdown).toContain('凌空小鱼儿');expect(r.clip.markdown).not.toContain('@@');
+});
+
+test("WeChat code paragraphs become fenced blocks and repeated title blocks are dropped",()=>{
+  const mono="font-family:Consolas, Menlo, Monaco, monospace;font-size:14px";
+  const convert=(content,title="标题在这里")=>readArticle(createDocument(`<html><body><h1 id="activity-name">${title}</h1><div id="js_content">${content}</div></body></html>`),urls.wechat,"公众号");
+  // The fence keeps the literal text: WeChat ships no whitespace between tokens.
+  const code=convert(`<p><span>标题</span></p><section><span>在这里</span></section><p><span style="${mono}">func</span><span style="${mono}">main</span><span style="${mono}">()</span><br><span style="${mono}">\treturn 1</span></p><p><span style="${mono}">$ tailcat --help</span></p><ul><li><section><span>第一项</span></section></li></ul><p><span>宽&nbsp;窄</span></p>`);
+  expect(code.ok).toBe(true);
+  expect(code.clip.markdown).toContain("```\nfuncmain()\n\treturn 1\n```");
+  expect(code.clip.markdown).toContain("```\n$ tailcat --help\n```");
+  expect(code.clip.markdown).not.toContain("## 标题");
+  expect(code.clip.markdown).toContain("-   第一项");
+  expect(code.clip.markdown).not.toContain("\u00a0");
+  // A span boundary inside a token must not invent a space.
+  expect(convert(`<p><span style="${mono}">--no</span><span style="${mono}">color</span><br><span style="${mono}">0</span><span style="${mono}">xFF</span></p>`).clip.markdown).toContain("```\n--nocolor\n0xFF\n```");
+  // A leading block that only starts the title is article text, not a repeat.
+  expect(convert(`<p>Go</p><p>Here are the examples.</p>`,"Go language guide").clip.markdown).toContain("Go");
+  expect(convert(`<p>Go</p><p><img src="/cover.png"></p><p>正文</p>`,"Go language guide").clip.markdown).toContain("Go");
+  // A complete title still goes, including one split across paragraphs.
+  expect(convert(`<p>Go</p><p> language guide</p><p>正文</p>`,"Go language guide").clip.markdown).toBe("正文");
+  // An image-only or empty leading block is content, or noise, but never a title.
+  const picture=convert(`<p><img src="/cover.png"></p><p><span>标题在这里</span></p><p><span>正文</span></p>`);
+  expect(picture.clip.markdown).toContain("cover.png");
+  expect(picture.clip.markdown).toContain("标题在这里");
+  expect(convert(`<p></p><p><span>标题在这里</span></p><p><span>正文</span></p>`).clip.markdown).toBe("正文");
+  // Ordinary prose keeps its inline code and links; only whole code paragraphs fence.
+  expect(convert(`<p>Run <code style="${mono}">bun install</code> to install.</p>`).clip.markdown).toBe("Run `bun install` to install.");
+  const inlineLink=convert(`<p>See <a href="https://example.com/x"><code style="${mono}">docs</code></a> for more.</p>`).clip.markdown;
+  expect(inlineLink).toBe("See [`docs`](https://example.com/x) for more.");
 });

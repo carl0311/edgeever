@@ -1,7 +1,7 @@
 import { lazy, Suspense, useState, useEffect, useRef, type DragEvent } from "react";
 import { useTranslation } from "react-i18next";
 import * as m from "motion/react-m";
-import { ChevronDown, MoreHorizontal, Notebook as NotebookIcon, Plus, Pencil, Trash2, Share2, Globe } from "lucide-react";
+import { ChevronDown, Copy, Eye, EyeOff, FileUp, MoreHorizontal, Palette, Plus, Pencil, Trash2, Share2, Globe } from "lucide-react";
 import type { NotebookNode, NotebookDropPosition } from "@/lib/app-helpers";
 import {
   hasMemoDragData,
@@ -12,6 +12,7 @@ import {
   NOTEBOOK_DRAG_MIME,
   setMemoDragPreview,
 } from "@/lib/app-helpers";
+import { NotebookAppearanceContent, notebookRowStyle } from "./NotebookAppearanceContent";
 import { cn } from "@/lib/utils";
 import { formatNotebookMemoCount, type Notebook } from "@edgeever/shared";
 import {
@@ -35,6 +36,10 @@ export const NotebookTreeItem = ({
   onSelect,
   onCreateNotebook,
   onRenameNotebook,
+  onCopyNotebookId,
+  onImportMarkdown,
+  onEditNotebookAppearance,
+  onToggleAllNotes,
   onDeleteNotebook,
   onMoveNotebook,
   onMoveMemos,
@@ -53,6 +58,10 @@ export const NotebookTreeItem = ({
   onSelect: (notebookId: string) => void;
   onCreateNotebook: (parentId?: string | null) => void;
   onRenameNotebook: (notebook: Notebook) => void;
+  onCopyNotebookId: (id: string) => void;
+  onImportMarkdown: (notebookId: string) => void;
+  onEditNotebookAppearance: (notebook: Notebook) => void;
+  onToggleAllNotes: (notebook: Notebook) => void;
   onDeleteNotebook: (notebook: Notebook) => void;
   onMoveNotebook: (notebookId: string, targetNotebookId: string, position: NotebookDropPosition) => void;
   onMoveMemos: (memoIds: string[], targetNotebookId: string) => void;
@@ -69,18 +78,18 @@ export const NotebookTreeItem = ({
   const [shareOpen, setShareOpen] = useState(false);
   const directlyShared = Boolean(sharedNotebookIds?.has(node.id));
   const publicNotebook = inheritedPublic || directlyShared;
-  const shareActionLabel = t(
-    directlyShared
-      ? "sharing.manage"
-      : inheritedPublic
-        ? "sharing.notebookInheritedAction"
-        : "sharing.notebookTitle",
-  );
+  const shareActionLabel = t("sharing.notebookTitle");
   const open = !collapsedNotebookIds.has(node.id);
   const hasChildren = node.children.length > 0;
   const showsSplitCount = !showDescendantNotes && hasChildren;
   const selected = node.id === selectedNotebookId;
   const isInbox = node.slug === "inbox";
+  const VisibilityIcon = node.hiddenFromAllNotes ? Eye : EyeOff;
+  const visibilityAction = <>
+    <VisibilityIcon className="h-4 w-4 shrink-0" />
+    {t(node.hiddenFromAllNotes ? "notebookTree.showInAllNotes" : "notebookTree.hideFromAllNotes")}
+  </>;
+  const copyIdLabel = t(node.pendingCreation ? "notebookTree.copyIdAfterSync" : "notebookTree.copyId");
   const [dropPosition, setDropPosition] = useState<NotebookDropPosition | null>(null);
   const [actionsOpen, setActionsOpen] = useState(false);
   const actionsRef = useRef<HTMLDivElement>(null);
@@ -189,9 +198,12 @@ export const NotebookTreeItem = ({
         <ContextMenuTrigger asChild>
           <div
             data-notebook-id={node.id}
+            data-notebook-row-inverted={node.rowInverted || undefined}
             className={cn(
               "group relative flex h-9 cursor-pointer items-center gap-1 rounded-md px-2 text-xs transition-all duration-200 select-none",
-              selected
+              node.rowInverted
+                ? cn("notebook-inverted-row text-white", selected && "notebook-inverted-row-selected")
+                : selected
                 ? "edgeever-workspace-selection font-medium text-slate-950"
                 : "text-slate-700 hover:bg-slate-50",
               dropPosition === "inside" && "ring-2 ring-slate-300",
@@ -218,7 +230,7 @@ export const NotebookTreeItem = ({
             }}
             onDragEnd={clearExpandTimer}
             onDrop={handleDrop}
-            style={{ paddingLeft: `${8 + depth * 14}px` }}
+            style={{ ...notebookRowStyle(node), paddingLeft: `${8 + depth * 14}px` }}
           >
             {hasChildren ? (
               <TooltipProvider><Tooltip><TooltipTrigger asChild>
@@ -284,18 +296,10 @@ export const NotebookTreeItem = ({
                   }
                 }}
               >
-                <NotebookIcon className={cn("h-4 w-4 shrink-0 transition-colors duration-200", selected ? "text-slate-950" : "text-slate-500")} />
-                <span
-                  className={cn(
-                    "truncate transition-colors duration-200",
-                    selected ? "font-semibold text-black dark:text-slate-950" : "font-medium text-slate-800 group-hover:text-slate-950"
-                  )}
-                >
-                  {node.name}
-                </span>
+                <NotebookAppearanceContent notebook={node} selected={selected} />
                 {publicNotebook ? (
                   <Globe
-                    className={cn("h-3.5 w-3.5 shrink-0", selected ? "text-slate-700" : "text-slate-500")}
+                    className={cn("h-3.5 w-3.5 shrink-0", node.rowInverted ? "text-white/80" : selected ? "text-slate-700" : "text-slate-500")}
                     role="img"
                     aria-label={t("sharing.notebookPublic")}
                   />
@@ -303,7 +307,7 @@ export const NotebookTreeItem = ({
                 <span
                   className={cn(
                     "shrink-0 tabular-nums text-xs font-normal transition-colors duration-200",
-                    selected ? "text-slate-900 font-medium" : "text-slate-400 group-hover:text-slate-500"
+                    node.rowInverted ? "text-white/80" : selected ? "text-slate-900 font-medium" : "text-slate-400 group-hover:text-slate-500"
                   )}
                   aria-hidden="true"
                 >
@@ -314,7 +318,8 @@ export const NotebookTreeItem = ({
                 <TooltipProvider><Tooltip><TooltipTrigger asChild>
                   <button
                     className={cn(
-                      "edgeever-reveal-on-touch hidden h-6 w-6 items-center justify-center rounded-md group-focus-within:flex group-hover:flex transition-colors duration-150",
+                      "edgeever-reveal-on-touch h-6 w-6 items-center justify-center rounded-md transition-colors duration-150",
+                      directlyShared ? "flex" : "hidden group-focus-within:flex group-hover:flex",
                       selected ? "hover:bg-slate-200" : "hover:bg-slate-100"
                     )}
                     type="button"
@@ -348,11 +353,51 @@ export const NotebookTreeItem = ({
                     onClick={(event) => {
                       event.stopPropagation();
                       setActionsOpen(false);
+                      onImportMarkdown(node.id);
+                    }}
+                  >
+                    <FileUp className="h-4 w-4" />
+                    {t("noteImport.markdownImport")}
+                  </button>
+                  <button
+                    className="flex h-9 w-full items-center gap-2 rounded-sm px-2 text-left text-xs outline-none hover:bg-slate-100"
+                    type="button"
+                    onClick={(event) => {
+                      event.stopPropagation();
+                      setActionsOpen(false);
                       onRenameNotebook(node);
                     }}
                   >
                     <Pencil className="h-4 w-4" />
                     {t("notebookTree.rename")}
+                  </button>
+                  <button
+                    className="flex h-9 w-full items-center gap-2 rounded-sm px-2 text-left text-xs hover:bg-slate-100 focus-visible:ring-2 disabled:opacity-50"
+                    type="button"
+                    disabled={node.pendingCreation}
+                    onClick={(event) => {
+                      event.stopPropagation();
+                      setActionsOpen(false);
+                      onCopyNotebookId(node.id);
+                    }}
+                  >
+                    <Copy className="h-4 w-4 shrink-0" />
+                    {copyIdLabel}
+                  </button>
+                  <button className="flex h-9 w-full items-center gap-2 rounded-sm px-2 text-left text-xs outline-none hover:bg-slate-100"
+                    type="button" onClick={event => { event.stopPropagation(); setActionsOpen(false); onEditNotebookAppearance(node); }}>
+                    <Palette className="h-4 w-4" />{t("notebookAppearance.title")}
+                  </button>
+                  <button
+                    className="flex min-h-9 w-full items-center gap-2 rounded-sm px-2 py-1 text-left text-xs hover:bg-slate-100 focus-visible:ring-2"
+                    type="button"
+                    onClick={event => {
+                      event.stopPropagation();
+                      setActionsOpen(false);
+                      onToggleAllNotes(node);
+                    }}
+                  >
+                    {visibilityAction}
                   </button>
                   <button
                     className="flex h-9 w-full items-center gap-2 rounded-sm px-2 text-left text-xs outline-none hover:bg-slate-100"
@@ -418,10 +463,31 @@ export const NotebookTreeItem = ({
           </ContextMenuItem>
           <ContextMenuItem
             className="flex h-9 items-center gap-2 px-3 text-xs text-slate-700 hover:bg-slate-50 cursor-pointer outline-none"
+            onSelect={() => onImportMarkdown(node.id)}
+          >
+            <FileUp className="h-4 w-4" />
+            {t("noteImport.markdownImport")}
+          </ContextMenuItem>
+          <ContextMenuItem
+            className="flex h-9 items-center gap-2 px-3 text-xs text-slate-700 hover:bg-slate-50 cursor-pointer outline-none"
             onClick={() => onRenameNotebook(node)}
           >
             <Pencil className="h-4 w-4" />
             {t("notebookTree.rename")}
+          </ContextMenuItem>
+          <ContextMenuItem
+            className="flex h-9 items-center gap-2 px-3 text-xs cursor-pointer"
+            disabled={node.pendingCreation}
+            onSelect={() => onCopyNotebookId(node.id)}
+          >
+            <Copy className="h-4 w-4 shrink-0" />
+            {copyIdLabel}
+          </ContextMenuItem>
+          <ContextMenuItem className="flex h-9 items-center gap-2 px-3 text-xs cursor-pointer" onClick={() => onEditNotebookAppearance(node)}>
+            <Palette className="h-4 w-4" />{t("notebookAppearance.title")}
+          </ContextMenuItem>
+          <ContextMenuItem className="flex min-h-9 items-center gap-2 px-3 text-xs cursor-pointer" onSelect={() => onToggleAllNotes(node)}>
+            {visibilityAction}
           </ContextMenuItem>
           <ContextMenuItem className="flex h-9 items-center gap-2 px-3 text-xs cursor-pointer" onClick={() => setShareOpen(true)}>
             <Share2 className="h-4 w-4" />{shareActionLabel}
@@ -474,6 +540,10 @@ export const NotebookTreeItem = ({
               onSelect={onSelect}
               onCreateNotebook={onCreateNotebook}
               onRenameNotebook={onRenameNotebook}
+              onCopyNotebookId={onCopyNotebookId}
+              onImportMarkdown={onImportMarkdown}
+              onEditNotebookAppearance={onEditNotebookAppearance}
+              onToggleAllNotes={onToggleAllNotes}
               onDeleteNotebook={onDeleteNotebook}
               onMoveNotebook={onMoveNotebook}
               onMoveMemos={onMoveMemos}

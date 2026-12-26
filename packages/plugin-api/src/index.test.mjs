@@ -1,10 +1,12 @@
 import { describe, expect, test } from "bun:test";
 import {
+  getThemeContrastWarnings,
   mergeCommunityMarketplace,
   normalizePluginPanelChrome,
   parseExtensionManifest,
   parseMarketplaceRegistry,
   rememberMarketplaceRevocations,
+  resolveThemeTokens,
 } from "./index.ts";
 
 describe("extension manifests", () => {
@@ -86,7 +88,40 @@ describe("extension manifests", () => {
     expect(() => parseExtensionManifest({ ...base, apiVersion: "2", settingsUi: "custom" })).toThrow('settingsUi to be "host"');
   });
 
-  test("rejects unknown theme tokens", () => {
+  test("validates code block colors and highlight palettes independently", () => {
+    const theme = {
+      type: "theme", id: "org.edgeever.code", name: "Code", version: "1.0.0",
+      themeApiVersion: "1", modes: ["light", "dark"],
+      light: { "editor.codeBlockHighlight": "dark", "color.codeBlockBackground": "#24283b" },
+      dark: { "editor.codeBlockHighlight": "light", "color.codeBlockText": "#24283bff" },
+    };
+    expect(parseExtensionManifest(theme).dark).toEqual(theme.dark);
+    for (const dark of [
+      { "editor.codeBlockHighlight": "system" },
+      { "color.codeBlockBackground": "inherit" },
+      { "color.codeBlockText": "red" },
+    ]) {
+      expect(() => parseExtensionManifest({ ...theme, dark })).toThrow();
+    }
+  });
+
+  test("ignores unknown theme tokens by default for forward compatibility and rejects them in strict mode", () => {
+    const warnings = [];
+    const parsed = parseExtensionManifest({
+      type: "theme",
+      id: "org.edgeever.theme",
+      name: "Theme",
+      version: "1.0.0",
+      themeApiVersion: "1",
+      modes: ["light"],
+      light: { "color.background": "#ffffff", "unsafe.selector": "body" },
+      extraTopLevel: "dropped",
+    }, { onWarning: (message) => warnings.push(message) });
+
+    expect(parsed.light).toEqual({ "color.background": "#ffffff" });
+    expect(parsed).not.toHaveProperty("extraTopLevel");
+    expect(warnings).toEqual(["Ignored unsupported theme token: unsafe.selector"]);
+
     expect(() => parseExtensionManifest({
       type: "theme",
       id: "org.edgeever.theme",
@@ -95,7 +130,114 @@ describe("extension manifests", () => {
       themeApiVersion: "1",
       modes: ["light"],
       light: { "unsafe.selector": "body" },
-    })).toThrow("Unsupported theme token");
+    }, { strictThemeTokens: true })).toThrow("Unsupported theme token");
+  });
+
+  test("validates modes against light/dark blocks, supports dark-only and common shared tokens", () => {
+    const darkOnly = parseExtensionManifest({
+      type: "theme",
+      id: "org.edgeever.dark-only",
+      name: "Dark Only",
+      version: "1.0.0",
+      themeApiVersion: "1",
+      platforms: ["web", "desktop"],
+      modes: ["dark"],
+      common: {
+        "font.body": '"霞鹜文楷", "PingFang SC", sans-serif',
+        "font.mono": '"JetBrains Mono", "思源等宽", monospace',
+        "radius.medium": "0.5rem",
+        "editor.contentWidth": "840px",
+        "density.scale": "0.95",
+      },
+      dark: {
+        "color.background": "#121315",
+        "color.surface": "#1c1e22",
+        "color.sidebar": "#17181a",
+        "color.selection": "#2c3038",
+        "color.text": "#f1f5f9",
+        "color.link": "#5ec49a",
+      },
+    });
+
+    expect(darkOnly.type).toBe("theme");
+    expect(darkOnly.light).toBeUndefined();
+    expect(resolveThemeTokens(darkOnly, "light")).toBeNull();
+    expect(resolveThemeTokens(darkOnly, "dark")).toMatchObject({
+      "font.body": '"霞鹜文楷", "PingFang SC", sans-serif',
+      "color.background": "#121315",
+      "color.sidebar": "#17181a",
+    });
+
+    expect(() => parseExtensionManifest({
+      type: "theme",
+      id: "org.edgeever.missing-dark",
+      name: "Missing Dark",
+      version: "1.0.0",
+      themeApiVersion: "1",
+      modes: ["light", "dark"],
+      light: { "color.background": "#ffffff" },
+    })).toThrow('dark tokens are required');
+
+    expect(() => parseExtensionManifest({
+      type: "theme",
+      id: "org.edgeever.missing-light",
+      name: "Missing Light",
+      version: "1.0.0",
+      themeApiVersion: "1",
+      modes: ["light"],
+      dark: { "color.background": "#121315" },
+    })).toThrow('light tokens are required');
+  });
+
+  test("enforces safe bounds on typography, layout, and density theme tokens", () => {
+    const base = {
+      type: "theme",
+      id: "org.edgeever.bounds",
+      name: "Bounds",
+      version: "1.0.0",
+      themeApiVersion: "1",
+      modes: ["light"],
+    };
+    for (const light of [
+      { "font.size": "0px" },
+      { "font.size": "200px" },
+      { "radius.medium": "50%" },
+      { "radius.medium": "48px" },
+      { "editor.contentWidth": "100px" },
+      { "lineHeight.body": "0.5" },
+      { "density.scale": "0.5" },
+      { "density.scale": "1.99" },
+      { "font.body": "Inter; background: url(https://evil.example)" },
+    ]) {
+      expect(() => parseExtensionManifest({ ...base, light })).toThrow();
+    }
+  });
+
+  test("reports WCAG contrast warnings for low-contrast theme token pairs", () => {
+    const warnings = getThemeContrastWarnings({
+      "color.background": "#ffffff",
+      "color.surface": "#ffffff",
+      "color.text": "#cccccc",
+      "color.sidebar": "#1d1a33",
+      "color.sidebarText": "#2b2747",
+      "color.sidebarTextMuted": "#332e52",
+      "color.activityBar": "#171429",
+      "color.accent": "#22c55e",
+      "color.accentForeground": "#ffffff",
+      "color.createMemoButton": "#fef08a",
+      "color.createMemoButtonForeground": "#ffffff",
+      "color.codeBlockBackground": "#1e293b",
+      "color.codeBlockText": "#f8fafc",
+    });
+    expect(warnings.map((item) => item.pair)).toEqual([
+      "text-on-background",
+      "text-on-surface",
+      "sidebarText-on-sidebar",
+      "sidebarTextMuted-on-sidebar",
+      "sidebarText-on-activityBar",
+      "accentForeground-on-accent",
+      "createMemoButtonForeground-on-createMemoButton",
+    ]);
   });
 
   test("rejects CSS injection through theme values", () => {
@@ -146,6 +288,23 @@ describe("extension manifests", () => {
       entry: "./main.js",
       permissions: ["network", "network:public"],
     })).toMatchObject({ permissions: ["network", "network:public"] });
+  });
+
+  test("allows local AI agent session read permission", () => {
+    expect(parseExtensionManifest({
+      type: "plugin",
+      id: "org.edgeever.plugins.ai-memory",
+      name: "AI Memory",
+      version: "0.1.0",
+      apiVersion: "2",
+      settingsUi: "host",
+      entry: "./main.js",
+      platforms: ["desktop"],
+      permissions: ["agent-sessions:read", "ai:generate", "schedules"],
+    })).toMatchObject({
+      platforms: ["desktop"],
+      permissions: ["agent-sessions:read", "ai:generate", "schedules"],
+    });
   });
 
   test("normalizes a host-rendered plugin settings schema", () => {
@@ -241,6 +400,71 @@ describe("extension manifests", () => {
       ...base,
       settings: { fields: [{ key: "mode", type: "select", label: "Mode", options: [{ value: "a", label: "A" }], locales: { ja: { options: { missing: "不明" } } } }] },
     })).toThrow("invalid options");
+    expect(() => parseExtensionManifest({
+      ...base,
+      settings: {
+        groups: [{ id: "sources", label: "Sources" }, { id: "sources", label: "Duplicate" }],
+        fields: [{ key: "sources.codex", type: "boolean", label: "Codex" }],
+      },
+    })).toThrow("Duplicate plugin setting group id");
+    expect(() => parseExtensionManifest({
+      ...base,
+      settings: {
+        fields: [{ key: "sources.codex", type: "boolean", label: "Codex", group: "missing" }],
+      },
+    })).toThrow("unknown group");
+    expect(() => parseExtensionManifest({
+      ...base,
+      settings: {
+        fields: [{ key: "sources.codex", type: "boolean", label: "Codex", icon: "https://evil.example/logo.svg" }],
+      },
+    })).toThrow("valid icon token");
+  });
+
+  test("normalizes declarative setting groups and allowlisted field icons", () => {
+    const manifest = parseExtensionManifest({
+      type: "plugin",
+      id: "org.edgeever.grouped-settings",
+      name: "Grouped Settings",
+      version: "1.0.0",
+      apiVersion: "2",
+      settingsUi: "host",
+      entry: "./main.js",
+      permissions: [],
+      settings: {
+        groups: [
+          {
+            id: "sources",
+            label: "Session sources",
+            description: "Select local AI agents to scan.",
+            className: "ignored-group-style",
+            locales: {
+              zh_CN: { label: "会话来源", description: "选择要扫描的本机 AI Agent。" },
+            },
+          },
+        ],
+        fields: [
+          { key: "sources.claude-code", type: "boolean", label: "Claude Code", group: "sources", icon: "agent:claude-code", default: true },
+          { key: "sources.codex", type: "boolean", label: "Codex", icon: "agent:codex", default: true },
+          { key: "sources.future", type: "boolean", label: "Future Agent", icon: "agent:future-unknown", default: false },
+        ],
+      },
+    });
+
+    expect(manifest.settings?.groups).toEqual([
+      {
+        id: "sources",
+        label: "Session sources",
+        description: "Select local AI agents to scan.",
+        locales: {
+          "zh-CN": { label: "会话来源", description: "选择要扫描的本机 AI Agent。" },
+        },
+      },
+    ]);
+    expect(manifest.settings?.groups?.[0]).not.toHaveProperty("className");
+    expect(manifest.settings?.fields[0]).toMatchObject({ key: "sources.claude-code", group: "sources", icon: "agent:claude-code" });
+    expect(manifest.settings?.fields[1]).toMatchObject({ key: "sources.codex", icon: "agent:codex" });
+    expect(manifest.settings?.fields[2]).not.toHaveProperty("icon");
   });
 });
 

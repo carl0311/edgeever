@@ -4,38 +4,12 @@ import { deploymentPrompts, manualDeploymentCopy } from "@/deployment-prompts";
 import { getLocalizedPath } from "@/i18n";
 
 const { locale = "zh-CN" } = Astro.props;
-const isEnglish = locale !== "zh-CN";
+const isChinese = locale === "zh-CN";
+const isTraditionalChinese = locale === "zh-TW";
+const isEnglish = !isChinese && !isTraditionalChinese;
 
-const copy = isEnglish
+const copy = isChinese
   ? {
-      oneClick: "Option B: Manual Online Deployment",
-      agent: "Option A: Deploy with an AI Agent",
-      docker: "Option C: Docker Deployment",
-      recommended: "Recommended",
-      agentIntro:
-        "Copy the prompt below directly into an AI Agent (such as Codex, Claude, Cursor, WorkBuddy, Antigravity, OpenClaw, Hermes Agent, etc.). During execution, if access to GitHub or Cloudflare is required, review the requested permissions and follow the prompts to authorize access.",
-      agentGuide: "Detailed requirements: AI Agent Cloudflare Deployment",
-      agentGuideHref:
-        "https://github.com/tianma-if/edgeever/blob/main/docs/agent-deploy-cloudflare.md",
-      oneClickIntro: manualDeploymentCopy["en-US"].intro,
-      manualSteps: manualDeploymentCopy["en-US"].steps,
-      oneClickGuide: "Open the online deployment guide",
-      oneClickGuideHref:
-        "https://github.com/tianma-if/edgeever/blob/main/docs/deploy-cloudflare-button.md",
-      dockerTitle: "One-command Docker self-hosting",
-      dockerPrerequisite: "Install Docker with Docker Compose v2 before running the command.",
-      dockerGuide: "Open the complete Docker deployment guide",
-      dockerGuideHref: getLocalizedPath(locale, "/docker-deploy"),
-      dockerCommandLabel: "COMMAND",
-      copyCommand: "Copy command",
-      promptLabel: "PROMPT",
-      copyPrompt: "Copy prompt",
-      copying: "Copying...",
-      copied: "Copied",
-      copyFailed: "Copy failed",
-      promptText: deploymentPrompts["en-US"],
-    }
-  : {
       oneClick: "方案二：手动在线部署",
       agent: "方案一：交给 AI Agent 部署",
       docker: "方案三：Docker 部署",
@@ -53,7 +27,7 @@ const copy = isEnglish
       dockerTitle: "一条命令完成 Docker 自托管",
       dockerPrerequisite: "运行命令前，请先安装 Docker 环境（含 Docker Compose v2）。",
       dockerGuide: "查看完整 Docker 部署指南",
-      dockerGuideHref: "/docker-deploy",
+      dockerGuideHref: "/docker-deploy/",
       dockerCommandLabel: "COMMAND",
       copyCommand: "复制命令",
       promptLabel: "PROMPT",
@@ -62,18 +36,75 @@ const copy = isEnglish
       copied: "已复制",
       copyFailed: "复制失败",
       promptText: deploymentPrompts["zh-CN"],
-    };
+    }
+  : isTraditionalChinese
+    ? {
+        oneClick: "方案二：手動線上部署",
+        agent: "方案一：交給 AI Agent 部署",
+        docker: "方案三：Docker 部署",
+        recommended: "推薦",
+        agentIntro:
+          "將下方提示詞直接複製傳送給 AI Agent（如 Codex、Claude、Cursor、WorkBuddy、Antigravity、OpenClaw、Hermes Agent 等）。執行過程中，如需存取 GitHub 或 Cloudflare，請確認權限範圍並按提示完成授權。",
+        agentGuide: "詳細約定與要求：AI Agent 線上部署約定",
+        agentGuideHref:
+          "https://github.com/tianma-if/edgeever/blob/main/docs/agent-deploy-cloudflare.zh-CN.md",
+        oneClickIntro: "請嚴格按順序完成以下 7 步線上操作：",
+        manualSteps: manualDeploymentCopy["zh-CN"].steps,
+        oneClickGuide: "查看線上部署文件",
+        oneClickGuideHref:
+          "https://github.com/tianma-if/edgeever/blob/main/docs/deploy-cloudflare-button.zh-CN.md",
+        dockerTitle: "一條指令完成 Docker 自託管",
+        dockerPrerequisite: "運行指令前，請先安裝 Docker 環境（含 Docker Compose v2）。",
+        dockerGuide: "查看完整 Docker 部署指南",
+        dockerGuideHref: getLocalizedPath(locale, "/docker-deploy"),
+        dockerCommandLabel: "COMMAND",
+        copyCommand: "複製指令",
+        promptLabel: "PROMPT",
+        copyPrompt: "複製提示詞",
+        copying: "複製中...",
+        copied: "已複製",
+        copyFailed: "複製失敗",
+        promptText: deploymentPrompts["zh-CN"],
+      }
+    : {
+        oneClick: "Option B: Manual Online Deployment",
+        agent: "Option A: Deploy with an AI Agent",
+        docker: "Option C: Docker Deployment",
+        recommended: "Recommended",
+        agentIntro:
+          "Copy the prompt below directly into an AI Agent (such as Codex, Claude, Cursor, WorkBuddy, Antigravity, OpenClaw, Hermes Agent, etc.). During execution, if access to GitHub or Cloudflare is required, review the requested permissions and follow the prompts to authorize access.",
+        agentGuide: "Detailed requirements: AI Agent Cloudflare Deployment",
+        agentGuideHref:
+          "https://github.com/tianma-if/edgeever/blob/main/docs/agent-deploy-cloudflare.md",
+        oneClickIntro: manualDeploymentCopy["en-US"].intro,
+        manualSteps: manualDeploymentCopy["en-US"].steps,
+        oneClickGuide: "Open the online deployment guide",
+        oneClickGuideHref:
+          "https://github.com/tianma-if/edgeever/blob/main/docs/deploy-cloudflare-button.md",
+        dockerTitle: "One-command Docker self-hosting",
+        dockerPrerequisite: "Install Docker with Docker Compose v2 before running the command.",
+        dockerGuide: "Open the complete Docker deployment guide",
+        dockerGuideHref: getLocalizedPath(locale, "/docker-deploy"),
+        dockerCommandLabel: "COMMAND",
+        copyCommand: "Copy command",
+        promptLabel: "PROMPT",
+        copyPrompt: "Copy prompt",
+        copying: "Copying...",
+        copied: "Copied",
+        copyFailed: "Copy failed",
+        promptText: deploymentPrompts["en-US"],
+      };
 ---
 
 <section class="not-prose relative left-1/2 my-10 w-[min(92vw,960px)] -translate-x-1/2" data-agent-install-tabs>
-  <!-- Segmented Control Tab Header (Radix / Shadcn Segmented Control Pill Style) -->
+  <!-- Segmented Control Tab Header -->
   <div
-    class="mx-auto grid max-w-[900px] grid-cols-1 gap-1 rounded-2xl border border-slate-300/60 bg-slate-200/80 p-1 text-xs font-semibold shadow-2xs select-none md:grid-cols-3 lg:text-sm"
+    class="mx-auto grid max-w-[900px] grid-cols-1 gap-1 rounded-full bg-surface p-1.5 text-xs font-semibold select-none md:grid-cols-3 lg:text-sm"
     role="tablist"
     aria-label={isEnglish ? "Deployment options" : "部署方式"}
   >
     <button
-      class="agent-install-tab active flex items-center justify-center gap-1.5 whitespace-nowrap px-2 sm:px-3 py-2 sm:py-2.5 rounded-xl transition-all cursor-pointer bg-white text-slate-950 font-bold shadow-xs"
+      class="agent-install-tab active flex items-center justify-center gap-1.5 whitespace-nowrap px-3 py-2.5 rounded-full transition-all cursor-pointer bg-white text-ink font-bold shadow-[0_2px_10px_rgba(15,23,42,0.08)]"
       type="button"
       role="tab"
       id="agent-install-tab-agent"
@@ -83,10 +114,10 @@ const copy = isEnglish
       aria-selected="true">
       <Icon class="h-4 w-4 shrink-0 text-[#F48120]" name="simple-icons:cloudflare" aria-hidden="true" />
       <span>{copy.agent}</span>
-      <span class="shrink-0 rounded-md bg-emerald-100 text-emerald-800 px-1.5 py-0.5 text-[10px] sm:text-xs font-bold">{copy.recommended}</span>
+      <span class="shrink-0 rounded-full bg-brand/12 text-brand-text px-2 py-0.5 text-[10px] sm:text-xs font-bold">{copy.recommended}</span>
     </button>
     <button
-      class="agent-install-tab flex items-center justify-center gap-1.5 whitespace-nowrap px-2 sm:px-3 py-2 sm:py-2.5 rounded-xl transition-all cursor-pointer text-slate-500 hover:text-slate-900"
+      class="agent-install-tab flex items-center justify-center gap-1.5 whitespace-nowrap px-3 py-2.5 rounded-full transition-all cursor-pointer text-ink-muted hover:text-ink"
       type="button"
       role="tab"
       id="agent-install-tab-one-click"
@@ -98,19 +129,20 @@ const copy = isEnglish
       <span>{copy.oneClick}</span>
     </button>
     <button
-      class="agent-install-tab flex items-center justify-center gap-1.5 whitespace-nowrap px-2 sm:px-3 py-2 sm:py-2.5 rounded-xl transition-all cursor-pointer text-slate-500 hover:text-slate-900"
+      class="agent-install-tab flex items-center justify-center gap-1.5 whitespace-nowrap px-3 py-2.5 rounded-full transition-all cursor-pointer text-ink-muted hover:text-ink"
       type="button"
       role="tab"
       id="agent-install-tab-docker"
       data-tab-target="docker"
       aria-controls="agent-install-panel-docker"
+      aria-label={`${copy.docker} · Docker`}
       aria-selected="false">
       <Icon class="h-4 w-4 shrink-0 text-[#2496ED]" name="bx:bxl-docker" aria-hidden="true" />
       <span>{copy.docker}</span>
     </button>
   </div>
 
-  <div class="mt-6 overflow-hidden rounded-[28px] bg-slate-100/90 px-4 py-6 sm:px-10 md:px-14 sm:py-8 border border-slate-200/60 shadow-xs">
+  <div class="mt-6 overflow-hidden rounded-[32px] bg-surface px-5 py-7 sm:px-10 md:px-14 sm:py-9">
     <div
       class="agent-install-panel hidden"
       id="agent-install-panel-one-click"
@@ -307,11 +339,11 @@ const copy = isEnglish
           item.setAttribute("tabindex", isActive ? "0" : "-1");
           item.classList.toggle("active", isActive);
           if (isActive) {
-            item.classList.add("bg-white", "text-slate-950", "font-bold", "shadow-xs");
-            item.classList.remove("text-slate-500");
+            item.classList.add("bg-white", "text-ink", "font-bold", "shadow-xs");
+            item.classList.remove("text-ink-muted");
           } else {
-            item.classList.remove("bg-white", "text-slate-950", "font-bold", "shadow-xs");
-            item.classList.add("text-slate-500");
+            item.classList.remove("bg-white", "text-ink", "font-bold", "shadow-xs");
+            item.classList.add("text-ink-muted");
           }
         });
 

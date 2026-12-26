@@ -1,6 +1,6 @@
 import type { PluginJsonValue } from "./index";
 /** Public, portable contracts for structured note editing. */
-export type PluginNoteKind = "text" | "mind-map" | "flowchart" | "architecture" | "table" | "poster" | "infographic" | "video";
+export type PluginNoteKind = "text" | "mind-map" | "flowchart" | "architecture" | "table" | "poster" | "infographic" | "whiteboard" | "video";
 export interface PluginContentNode {
     type: string;
     text?: string;
@@ -88,7 +88,7 @@ export interface PluginDiagramEditInput extends PluginStructuredEditInput {
     operations: PluginDiagramOperation[];
     reflow?: "preserve" | "all";
 }
-export type PluginTableFieldType = "text" | "number" | "checkbox" | "date" | "select" | "url" | "attachment";
+export type PluginTableFieldType = "text" | "number" | "checkbox" | "date" | "datetime" | "select" | "multiSelect" | "url" | "attachment";
 export interface PluginTableField {
     id: string;
     name: string;
@@ -101,7 +101,7 @@ export interface PluginTableAttachment {
     mimeType: string;
     byteSize: number;
 }
-export type PluginTableCell = string | number | boolean | null | PluginTableAttachment[];
+export type PluginTableCell = string | number | boolean | null | string[] | PluginTableAttachment[];
 /** Attachment writes use resource IDs; the host resolves their metadata and ownership. */
 export type PluginTableCellInput = string | number | boolean | null | string[];
 export interface PluginTableDocument {

@@ -1,11 +1,14 @@
-import { useCallback, useEffect, useState, type Dispatch, type MutableRefObject, type SetStateAction } from "react";
+import { useCallback, useEffect, useRef, useState, type Dispatch, type MutableRefObject, type SetStateAction } from "react";
 import type { QueryClient } from "@tanstack/react-query";
-import type { MemoDetail, MemoTemplate, Notebook, Resource } from "@edgeever/shared";
+import { getTablePageField, parseTableDocumentMetadata, type MemoDetail, type MemoTemplate, type Notebook, type Resource } from "@edgeever/shared";
 import { isBrowserOffline } from "@/lib/network-status";
+import { localDb } from "@/lib/local-db";
 import { emptySyncQueueSummary, type SyncQueueSummary } from "@/lib/sync-queue";
 import { MEMO_ID_REMAPPED_EVENT, NOTEBOOK_ID_REMAPPED_EVENT, notifyMemoIdRemapped, notifyMemoSyncAcknowledged, notifyNotebookIdRemapped } from "@/lib/sync-events";
-import { observeLocalMemoIdMappings, putLocalMemo, replaceLocalMemoId } from "@/lib/local-mirror";
+import { observeLocalMemoIdMappings, putLocalMemo, replaceLocalMemoId, syncLocalMirror } from "@/lib/local-mirror";
 import { remapMemoIdsInLists } from "@/lib/memo-list-cache";
+import { remapMemoReadingStyle } from "@/lib/memo-reading-style";
+import { remapDesktopMarkdownAssociationMemoId } from "@/lib/desktop-markdown-associations";
 import { preserveRemappedMemoDetailQueries, resolveSyncedMemoId } from "@/lib/workspace-refresh";
 
 type UseWorkspaceQueuedSyncOptions = {
@@ -33,9 +36,15 @@ export const useWorkspaceQueuedSync = ({
 }: UseWorkspaceQueuedSyncOptions) => {
   const [syncSummary, setSyncSummary] = useState<SyncQueueSummary>(emptySyncQueueSummary);
   const [isSyncingQueuedChanges, setIsSyncingQueuedChanges] = useState(false);
+  const dispatchingMemoIdRemapRef = useRef(false);
 
-  const applyMemoIdMappings = useCallback((memoIdMappings: ReadonlyMap<string, string>) => {
+  const applyWorkspaceMemoIdMappings = useCallback((memoIdMappings: ReadonlyMap<string, string>) => {
     if (memoIdMappings.size === 0) return;
+
+    for (const [temporaryId, remoteId] of memoIdMappings) {
+      remapMemoReadingStyle(localDataScope, temporaryId, remoteId);
+      remapDesktopMarkdownAssociationMemoId(localDataScope, temporaryId, remoteId);
+    }
 
     // Seed the durable-id query before changing the selection. The desktop
     // editor otherwise renders its loading state between the local-id and
@@ -45,7 +54,6 @@ export const useWorkspaceQueuedSync = ({
     // later adds the durable id without replacing that row, the list shows two
     // empty notes for one create.
     remapMemoIdsInLists(queryClient, memoIdMappings);
-    notifyMemoIdRemapped(memoIdMappings);
     const selectedMemoId = selectedMemoIdRef.current;
     const pendingMemoId = pendingCreatedMemoIdRef.current;
     const remappedSelectedMemoId = resolveSyncedMemoId(memoIdMappings, selectedMemoId);
@@ -62,18 +70,31 @@ export const useWorkspaceQueuedSync = ({
       selectedMemoIdRef.current = nextSelectedMemoId;
       setSelectedMemoId(nextSelectedMemoId);
     }
-  }, [pendingCreatedMemoIdRef, queryClient, selectedMemoIdRef, setCreatedMemoEditId, setSelectedMemoId]);
+  }, [localDataScope, pendingCreatedMemoIdRef, queryClient, selectedMemoIdRef, setCreatedMemoEditId, setSelectedMemoId]);
+
+  const applyMemoIdMappings = useCallback((memoIdMappings: ReadonlyMap<string, string>) => {
+    if (memoIdMappings.size === 0) return;
+
+    applyWorkspaceMemoIdMappings(memoIdMappings);
+    dispatchingMemoIdRemapRef.current = true;
+    try {
+      notifyMemoIdRemapped(memoIdMappings);
+    } finally {
+      dispatchingMemoIdRemapRef.current = false;
+    }
+  }, [applyWorkspaceMemoIdMappings]);
 
   useEffect(() => observeLocalMemoIdMappings(localDataScope, applyMemoIdMappings), [applyMemoIdMappings, localDataScope]);
 
   useEffect(() => {
     const handleMemoIdRemapped = (event: Event) => {
+      if (dispatchingMemoIdRemapRef.current) return;
       const mappings = (event as CustomEvent<ReadonlyMap<string, string>>).detail;
-      if (mappings instanceof Map) remapMemoIdsInLists(queryClient, mappings);
+      if (mappings instanceof Map) applyWorkspaceMemoIdMappings(mappings);
     };
     window.addEventListener(MEMO_ID_REMAPPED_EVENT, handleMemoIdRemapped);
     return () => window.removeEventListener(MEMO_ID_REMAPPED_EVENT, handleMemoIdRemapped);
-  }, [queryClient]);
+  }, [applyWorkspaceMemoIdMappings]);
 
   useEffect(() => {
     const handleNotebookIdRemapped = (event: Event) => {
@@ -83,9 +104,10 @@ export const useWorkspaceQueuedSync = ({
         const hasRemote = current.notebooks.some((notebook) => notebook.id === remoteId);
         return {
           ...current,
-          notebooks: hasRemote
+          notebooks: (hasRemote
             ? current.notebooks.filter((notebook) => notebook.id !== temporaryId)
-            : current.notebooks.map((notebook) => notebook.id === temporaryId ? { ...notebook, id: remoteId } : notebook),
+            : current.notebooks.map((notebook) => notebook.id === temporaryId ? { ...notebook, id: remoteId } : notebook))
+            .map((notebook) => notebook.parentId === temporaryId ? { ...notebook, parentId: remoteId } : notebook),
         };
       });
       setSelectedNotebookId((current) => current === temporaryId ? remoteId : current);
@@ -112,6 +134,7 @@ export const useWorkspaceQueuedSync = ({
       if (window.edgeeverDesktop?.isAvailable) {
         const { getDesktopSyncSummary, syncDesktopData } = await import("@/lib/desktop-sync");
         const result = await syncDesktopData();
+        if (result.paused) return;
         applyMemoIdMappings(result.memoIdMappings);
         window.dispatchEvent(new CustomEvent("edgeever:sync-completed", { detail: result }));
         setSyncSummary(await getDesktopSyncSummary());
@@ -120,6 +143,8 @@ export const useWorkspaceQueuedSync = ({
       }
 
       const { syncQueuedChanges } = await import("@/lib/sync-queue");
+      let trashedNotebook = false;
+      let linkedChanges = false;
       const result = await syncQueuedChanges({
         scope: localDataScope,
         onMemoAcknowledged: async (memo) => {
@@ -129,6 +154,9 @@ export const useWorkspaceQueuedSync = ({
           notifyMemoSyncAcknowledged(memo);
         },
         onSynced: async (memo, item) => {
+          if (item.kind === "memo.update" && (memo.rowPage || (memo.structuredTable && Boolean(getTablePageField(parseTableDocumentMetadata(memo.contentMarkdown)))))) {
+            linkedChanges = true;
+          }
           if (item.kind === "memo.create") {
             const remappedMemo = await replaceLocalMemoId(localDataScope, item.memoId, memo);
             applyMemoIdMappings(new Map([[item.memoId, memo.id]]));
@@ -143,14 +171,16 @@ export const useWorkspaceQueuedSync = ({
           ]);
         },
         onActionSynced: async (result, item) => {
+          if (item.kind === "notebook.trash") {
+            trashedNotebook = true;
+            return;
+          }
           if (!result || !["memo.merge", "notebook.create", "notebook.update", "template.create", "template.update", "resource.create"].includes(item.kind)) return;
           const {
             deleteLocalMemo,
-            deleteLocalNotebook,
             deleteLocalTemplate,
             getLocalMemo,
             putLocalMemo: putMemo,
-            putLocalNotebook,
             putLocalResource,
             putLocalTemplate,
           } = await import("@/lib/local-mirror");
@@ -168,11 +198,9 @@ export const useWorkspaceQueuedSync = ({
               if (source) await putMemo(localDataScope, { ...source, mergedIntoMemoId: (result as MemoDetail).id });
             }));
           } else if (item.kind === "notebook.create" && "name" in result && temporaryId) {
-            await deleteLocalNotebook(localDataScope, temporaryId);
-            await putLocalNotebook(localDataScope, result as Notebook);
+            // The sync core committed the mirror, references, mapping and
+            // acknowledgement together before notifying the live UI.
             notifyNotebookIdRemapped(temporaryId, (result as Notebook).id);
-          } else if (item.kind === "notebook.update" && "name" in result) {
-            await putLocalNotebook(localDataScope, result as Notebook);
           } else if (item.kind === "template.create" && "contentMarkdown" in result && temporaryId) {
             await deleteLocalTemplate(localDataScope, temporaryId);
             await putLocalTemplate(localDataScope, result as MemoTemplate);
@@ -182,8 +210,14 @@ export const useWorkspaceQueuedSync = ({
           await invalidateSyncQueries();
         },
       });
+      if (trashedNotebook || linkedChanges) {
+        // Pull server-only notes after pushing the rest of the queue so an
+        // earlier snapshot cannot overwrite outstanding local changes.
+        const remaining = await localDb.syncQueue.filter((item) => !item.scope || item.scope === localDataScope).first();
+        if (!remaining) await syncLocalMirror(localDataScope).catch(() => undefined);
+      }
       window.dispatchEvent(new CustomEvent("edgeever:sync-completed", { detail: result }));
-      if (result.failed > 0) await invalidateSyncQueries();
+      if (trashedNotebook || linkedChanges || result.failed > 0) await invalidateSyncQueries();
     } finally {
       setIsSyncingQueuedChanges(false);
     }

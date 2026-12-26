@@ -1,4 +1,5 @@
 import { describe, expect, test } from "bun:test";
+import { NEW_IMAGE_WIDTH_PERCENT } from "./image-display.ts";
 import {
   countMemoCharacters,
   DEFAULT_MEMO_TITLE,
@@ -135,6 +136,25 @@ describe("PDF attachment Markdown compatibility", () => {
 });
 
 describe("file attachment Markdown compatibility", () => {
+  test("keeps literal entities and escapes in attachment labels without changing resource URL suffixes", () => {
+    const url = "/api/v1/resources/res_label/blob?download=1&copy=2#page=3";
+    for (const [extension, type] of [["pdf", PDF_ATTACHMENT_NODE_TYPE], ["zip", FILE_ATTACHMENT_NODE_TYPE]]) {
+      const label = `literal &copy; &#91; \\[.${extension}`;
+      const doc = { type: "doc", content: [{ type: "paragraph", content: [{ type, attrs: { url, label } }] }] };
+      const reopened = markdownToDoc(docToMarkdown(doc)).content[0].content[0];
+      expect(reopened).toMatchObject({ type, attrs: { label, url } });
+    }
+  });
+
+  test("retains inline attachment labels containing an escaped opening bracket", () => {
+    for (const [extension, type] of [["pdf", PDF_ATTACHMENT_NODE_TYPE], ["zip", FILE_ATTACHMENT_NODE_TYPE]]) {
+      const markdown = `See [report\\[2026.${extension}](/api/v1/resources/res_bracket/blob)`;
+      const parsed = markdownToDoc(markdown);
+      expect(parsed.content[0].content.some(node => node.type === type)).toBe(true);
+      expect(markdownToDoc(docToMarkdown(parsed)).content[0].content.some(node => node.type === type)).toBe(true);
+    }
+  });
+
   test("parses a stored non-PDF resource link as an attachment card", () => {
     const markdown = "[Attachment: budget.xlsx](/api/v1/resources/res_sheet/blob)";
     const doc = markdownToDoc(markdown);
@@ -590,9 +610,9 @@ hello **world**
     expect(doc.content[0]?.type).toBe("details");
     expect(doc.content[0]?.content?.[1]?.content?.[0]).toMatchObject({
       type: "image",
-      attrs: { src: "https://example.com/a.png", alt: "pic", width: 50 },
+      attrs: { src: "https://example.com/a.png", alt: "pic", width: NEW_IMAGE_WIDTH_PERCENT },
     });
-    expect(docToMarkdown(doc)).toContain('<img src="https://example.com/a.png" alt="pic" width="50%" />');
+    expect(docToMarkdown(doc)).toContain(`<img src="https://example.com/a.png" alt="pic" width="${NEW_IMAGE_WIDTH_PERCENT}%" />`);
   });
 
   test("plays a remote video inside details through the existing attachment", () => {
@@ -710,6 +730,113 @@ describe("extra blank lines", () => {
     expect(doc.content.map((node) => node.type)).toEqual(["paragraph", "paragraph", "paragraph"]);
   });
 
+  test("round-trips empty paragraphs losslessly without inflating blank lines", () => {
+    for (const emptyCount of [0, 1, 2, 3, 4]) {
+      const initial = {
+        type: "doc",
+        content: [
+          { type: "paragraph", content: [{ type: "text", text: "A" }] },
+          ...Array.from({ length: emptyCount }, () => ({ type: "paragraph" })),
+          { type: "paragraph", content: [{ type: "text", text: "B" }] },
+        ],
+      };
+
+      const firstMarkdown = docToMarkdown(initial);
+      expect(firstMarkdown).toBe(`A${"\n".repeat(emptyCount + 2)}B`);
+      expect(firstMarkdown).not.toContain("&nbsp;");
+
+      let current = markdownToDoc(firstMarkdown);
+      for (let round = 0; round < 3; round += 1) {
+        const empties = current.content.filter((node) =>
+          node.type === "paragraph" && (!node.content || node.content.length === 0)
+        );
+        expect(empties).toHaveLength(emptyCount);
+        const nextMarkdown = docToMarkdown(current);
+        expect(nextMarkdown).toBe(firstMarkdown);
+        current = markdownToDoc(nextMarkdown);
+      }
+    }
+  });
+
+  test("round-trips leading, trailing, and post-block empty paragraphs stably", () => {
+    const cases = [
+      {
+        doc: { type: "doc", content: [{ type: "paragraph" }, { type: "paragraph", content: [{ type: "text", text: "A" }] }] },
+        expectedMarkdown: "\n\nA",
+        expectedEmpties: 1,
+      },
+      {
+        doc: { type: "doc", content: [{ type: "paragraph" }, { type: "paragraph" }, { type: "paragraph", content: [{ type: "text", text: "A" }] }] },
+        expectedMarkdown: "\n\n\nA",
+        expectedEmpties: 2,
+      },
+      {
+        doc: { type: "doc", content: [{ type: "paragraph", content: [{ type: "text", text: "A" }] }, { type: "paragraph" }] },
+        expectedMarkdown: "A\n\n",
+        expectedEmpties: 1,
+      },
+      {
+        doc: { type: "doc", content: [{ type: "paragraph", content: [{ type: "text", text: "A" }] }, { type: "paragraph" }, { type: "paragraph" }] },
+        expectedMarkdown: "A\n\n\n",
+        expectedEmpties: 2,
+      },
+      {
+        doc: {
+          type: "doc",
+          content: [
+            { type: "heading", attrs: { level: 2 }, content: [{ type: "text", text: "H" }] },
+            { type: "paragraph" },
+            { type: "paragraph", content: [{ type: "text", text: "B" }] },
+          ],
+        },
+        expectedMarkdown: "## H\n\n\nB",
+        expectedEmpties: 1,
+      },
+      {
+        doc: {
+          type: "doc",
+          content: [
+            { type: "codeBlock", attrs: { language: "js" }, content: [{ type: "text", text: "const x = 1;" }] },
+            { type: "paragraph" },
+            { type: "paragraph", content: [{ type: "text", text: "B" }] },
+          ],
+        },
+        expectedMarkdown: "```js\nconst x = 1;\n```\n\n\nB",
+        expectedEmpties: 1,
+      },
+    ];
+
+    for (const item of cases) {
+      const md = docToMarkdown(item.doc);
+      expect(md).toBe(item.expectedMarkdown);
+      const parsed = markdownToDoc(md);
+      const empties = parsed.content.filter((node) =>
+        node.type === "paragraph" && (!node.content || node.content.length === 0)
+      );
+      expect(empties).toHaveLength(item.expectedEmpties);
+      expect(docToMarkdown(parsed)).toBe(item.expectedMarkdown);
+    }
+  });
+
+  test("preserves exact blank-line counts when parsing legacy &nbsp; empty-paragraph markers", () => {
+    const legacyCases = [
+      { input: "A\n\n&nbsp;\n\nB", expectedEmpties: 1, normalized: "A\n\n\nB" },
+      { input: "A\n\n\n\n&nbsp;\n\nB", expectedEmpties: 2, normalized: "A\n\n\n\nB" },
+      { input: "A\n\n\n\n&nbsp;\n\n&nbsp;\n\nB", expectedEmpties: 3, normalized: "A\n\n\n\n\nB" },
+      { input: "A\n\n\n\n&nbsp;", expectedEmpties: 2, normalized: "A\n\n\n" },
+      { input: "\n\n&nbsp;\n\nA", expectedEmpties: 2, normalized: "\n\n\nA" },
+    ];
+
+    for (const item of legacyCases) {
+      const parsed = markdownToDoc(item.input);
+      const empties = parsed.content.filter((node) =>
+        node.type === "paragraph" && (!node.content || node.content.length === 0)
+      );
+      expect(empties).toHaveLength(item.expectedEmpties);
+      expect(docToMarkdown(parsed)).toBe(item.normalized);
+    }
+  });
+
   test("does not rewrite extra blank lines inside fenced code", () => {
     const markdown = "before\n\n```\nline\n\n\nline\n```\n\nafter";
     const doc = markdownToDoc(markdown);
@@ -743,6 +870,41 @@ describe("image gallery compatibility", () => {
 });
 
 describe("merge divider", () => {
+  test("combines image-only sources and existing galleries in source order", () => {
+    const first = { type: "image", attrs: { src: "https://example.com/first.png", alignment: "left", width: 35 } };
+    const second = markdownToDoc("![Second](https://example.com/second.png)\n\n![Third](https://example.com/third.png)");
+    const merged = mergeMemoDocs([{ type: "doc", content: [{ type: "paragraph" }, first] }, second]);
+    expect(merged.content).toEqual([{
+      type: "edgeeverImageGallery",
+      attrs: { layout: "auto" },
+      content: [first, ...second.content[0].content],
+    }]);
+    const reopened = markdownToDoc(docToMarkdown(merged));
+    expect(reopened.content.map((node) => node.type)).toEqual(["edgeeverImageGallery"]);
+    expect(reopened.content[0].content[0].attrs).toMatchObject(first.attrs);
+  });
+
+  test("keeps original block order and dividers whenever a source has prose", () => {
+    const photos = markdownToDoc("![First](https://example.com/first.png)\n\n![Second](https://example.com/second.png)");
+    const mixed = markdownToDoc("Above\n\n![Third](https://example.com/third.png)\n\nBelow");
+    const merged = mergeMemoDocs([photos, mixed]);
+    expect(merged.content).toEqual([...photos.content, { type: MERGE_DIVIDER_NODE_TYPE }, ...mixed.content]);
+  });
+
+  test("recovers images in older desktop sources without interpreting escaped literals", () => {
+    const markdown = "![First](/api/v1/resources/res_first/blob)";
+    const stored = { type: "doc", content: [{ type: "paragraph", content: [{ type: "text", text: markdown }] }] };
+    expect(resolveMemoContentDoc(stored, markdown)).toEqual(markdownToDoc(markdown));
+    expect(resolveMemoContentDoc(stored, `\\${markdown}`)).toBe(stored);
+
+    const mixedMarkdown = `Before\n\n${markdown}\n\nAfter`;
+    const legacyMixed = { type: "doc", content: ["Before", markdown, "After"].map((text) => ({
+      type: "paragraph", content: [{ type: "text", text }],
+    })) };
+    const mixed = resolveMemoContentDoc(legacyMixed, mixedMarkdown);
+    expect(mixed.content.map((node) => node.type)).toEqual(["paragraph", "image", "paragraph"]);
+  });
+
   test("joins source docs with a semantic merge divider node", () => {
     const merged = mergeMemoDocs([
       markdownToDoc("first note"),
@@ -792,6 +954,36 @@ describe("merge divider", () => {
 
     const resolved = resolveMemoContentDoc(legacyDoc, markdown);
     expect(resolved.content.some((node) => node.type === MERGE_DIVIDER_NODE_TYPE)).toBe(true);
+  });
+
+  test("recovers literal divider paragraphs from the old desktop merge format", () => {
+    const markdown = "first note\n\n---\n\nsecond note\n\n---\n\nthird note";
+    const legacyDoc = {
+      type: "doc",
+      content: markdown.split("\n").filter((line) => line.trim()).map((text) => ({
+        type: "paragraph", content: [{ type: "text", text }],
+      })),
+    };
+    const resolved = resolveMemoContentDoc(legacyDoc, markdown);
+    expect(resolved.content.map((node) => node.type)).toEqual([
+      "paragraph", "horizontalRule", "paragraph", "horizontalRule", "paragraph",
+    ]);
+    expect(docToText(resolved)).toContain("first note");
+    expect(docToText(resolved)).toContain("third note");
+  });
+
+  test("preserves an intentionally literal rule and rich content with a divergent Markdown copy", () => {
+    const literal = { type: "doc", content: [{ type: "paragraph", content: [{ type: "text", text: "---" }] }] };
+    expect(resolveMemoContentDoc(literal, "\\---")).toBe(literal);
+    const rich = {
+      type: "doc",
+      content: [
+        { type: "paragraph", content: [{ type: "text", text: "first", marks: [{ type: "bold" }] }] },
+        { type: "paragraph", content: [{ type: "text", text: "---" }] },
+        { type: "paragraph", content: [{ type: "text", text: "last" }] },
+      ],
+    };
+    expect(resolveMemoContentDoc(rich, "first\n\n---\n\nlast")).toBe(rich);
   });
 });
 

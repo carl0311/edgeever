@@ -4,6 +4,8 @@ import {
   docToText,
   getDiagramSummary,
   getInfographicSummary,
+  getPosterSummary,
+  getWhiteboardSummary,
   getTableSummary,
   resolveMemoContentDoc,
   type MemoDetail,
@@ -29,11 +31,14 @@ export const memoDetailQueryKey = (memoId: string, view: MemoView) => ["memo", m
 
 export const memoToSummary = (memo: MemoDetail): MemoSummary => ({
   id: memo.id,
+  ...(memo.rowPage ? { rowPage: memo.rowPage } : {}),
   notebookId: memo.notebookId,
   title: memo.title,
   excerpt: memo.excerpt || createExcerpt(memo.contentText || docToText(resolveMemoContentDoc(memo.contentJson, memo.contentMarkdown))),
   ...getDiagramSummary(memo.contentMarkdown),
   ...getInfographicSummary(memo.contentMarkdown),
+  ...getPosterSummary(memo.contentMarkdown),
+  ...getWhiteboardSummary(memo.contentMarkdown),
   ...getTableSummary(memo.contentMarkdown),
   tags: memo.tags,
   isPinned: memo.isPinned,

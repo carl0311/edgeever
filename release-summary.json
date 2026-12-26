@@ -1,17 +1,58 @@
 {
-  "version": "2.0.3",
+  "version": "2.75.2",
   "changes": {
     "en-US": [
-      "Fix AI generation failing with “undefined is not a function” on Android. Thanks @yulei666 for #630.",
-      "Fix Markdown formatting when importing notes on desktop."
+      "Debounce memo list search and update editor search highlights incrementally via ProseMirror plugin state to eliminate typing lag.",
+      "Avoid redundant EditorPane re-renders on selection or transaction updates and throttle repeated desktop resource cache-failure logs. Thanks to @iceyy-y (#1250).",
+      "Reduce Cloudflare D1 reads for MCP shared table pagination, polling, and batch record updates. Thanks to @TMGT (#1236).",
+      "Resolve Windows dsh.cmd shims directly without cmd.exe so DeepSeek Harness CLI is detected and launched reliably on Windows.",
+      "Preserve anti-aliased alpha channels in macOS menu bar tray template icons for sharper rendering on Retina displays.",
+      "Surface actionable guidance when Windows antivirus software blocks the desktop sidecar with EPERM, and update Windows preview documentation.",
+      "Save downloaded Android gallery media into DCIM/EdgeEver and transcode static WebP/AVIF images for broader system gallery compatibility.",
+      "Prevent chunk load errors and tool routes from getting stuck in safe startup mode on Web and Desktop.",
+      "Gate third-party OSS settings UI by instance policy and enforce public sharing and quota checks for built-in publish-image hosting.",
+      "Display the user avatar in the sidebar profile, streamline the account info card, and move the cloud trial purchase entry to the sidebar footer."
     ],
     "zh-CN": [
-      "修复 Android 上 AI 生成立即报错“undefined is not a function”的问题。感谢 @yulei666 的贡献（#630）。",
-      "修复桌面端导入 Markdown 笔记时格式未正确解析的问题。"
+      "为笔记列表搜索增加防抖，并将编辑器搜索高亮改为通过 ProseMirror 插件状态增量更新，消除搜索输入卡顿。",
+      "避免选区或事务更新时触发多余的编辑器重渲染，并对桌面端远端资源缓存失败日志进行节流。感谢 @iceyy-y（#1250）。",
+      "优化 MCP 共享多维表格的分页、轮询与批量记录更新查询，大幅降低 Cloudflare D1 读取行数。感谢 @TMGT（#1236）。",
+      "修复 Windows 下仅存在 dsh.cmd 时 DeepSeek Harness CLI 被误报为未安装的问题，并直接解析垫片启动而无需经过 cmd.exe。",
+      "保留 macOS 菜单栏托盘模板图标的抗锯齿透明通道，解决 Retina 屏幕下图标边缘锯齿和发虚问题。",
+      "在 Windows 杀毒软件拦截桌面端本地服务（EPERM）时提供可操作的排查提示，并同步更新 Windows 预览版文档。",
+      "修复 Android 端保存图片和视频至系统相册的路径（保存至 DCIM/EdgeEver），并将静态 WebP/AVIF 图片转码以提升相册兼容性。",
+      "修复 Web 与桌面端因脚本分片加载失败或停留在工具路由时陷入安全启动模式的问题。",
+      "按实例策略与套餐限制控制第三方 OSS 对象存储设置入口，并补全内置公开图床的分享权限与配额校验。",
+      "在侧边栏个人入口展示用户头像、精简账号信息卡片，并将云端试用购买入口移至侧边栏底部。"
     ],
     "ja": [
-      "Android で AI 生成時に「undefined is not a function」と表示される問題を修正しました。@yulei666 さんの貢献（#630）に感謝します。",
-      "デスクトップ版でノートをインポートする際に Markdown の書式が正しく反映されない問題を修正しました。"
+      "メモ一覧の検索にデバウンスを導入し、エディターの検索ハイライトを ProseMirror プラグイン状態で差分更新するようにして入力時のカクつきを解消しました。",
+      "選択変更やトランザクション更新時の不要なエディター再描画を防ぎ、デスクトップ版のリソースキャッシュ失敗ログをスロットリングしました。@iceyy-y（#1250）に感謝します。",
+      "MCP 共有テーブルのページネーション・ポーリング・一括レコード更新における Cloudflare D1 の読み取り数を大幅に削減しました。@TMGT（#1236）に感謝します。",
+      "Windows で dsh.cmd のみが存在する場合に DeepSeek Harness CLI が未インストールと誤判定される問題を修正し、cmd.exe を介さず直接起動できるようにしました。",
+      "macOS メニューバーのトレイテンプレートアイコンでアンチエイリアス付きアルファチャンネルを保持し、Retina ディスプレイでの表示を鮮明にしました。",
+      "Windows のセキュリティソフトによりデスクトップのサイドカー起動が EPERM でブロックされた場合に具体的な対処案内を表示し、Windows プレビュー版ドキュメントを更新しました。",
+      "Android でダウンロードした画像・動画を DCIM/EdgeEver に保存するようにし、静止 WebP/AVIF 画像を変換してシステムギャラリーとの互換性を改善しました。",
+      "Web およびデスクトップ版でチャンク読み込みエラーやツールルート滞在時にセーフ起動モードから抜け出せなくなる問題を修正しました。",
+      "インスタンスポリシーとプランに応じてサードパーティ OSS 設定 UI を制御し、内蔵公開画像ホスティングの共有権限およびクォータ検証を強化しました。",
+      "サイドバーのプロフィールにユーザーアバターを表示し、アカウント情報カードを整理するとともに、クラウド試用の購入リンクをサイドバー下部へ移動しました。"
+    ]
+  },
+  "appStoreChanges": {
+    "en-US": [
+      "Improve note search and editor responsiveness by reducing redundant re-renders and incremental search highlighting.",
+      "Reduce database reads for MCP shared table operations and refine storage and sharing policy checks.",
+      "Refine account profile display and improve overall stability."
+    ],
+    "zh-CN": [
+      "优化笔记搜索与编辑器响应速度，减少多余重渲染并采用增量搜索高亮。",
+      "优化 MCP 共享多维表格查询性能，并完善存储与分享策略校验。",
+      "优化账号资料展示并提升整体稳定性。"
+    ],
+    "ja": [
+      "不要な再描画の削減と検索ハイライトの差分更新により、メモ検索およびエディターの応答性を改善しました。",
+      "MCP 共有テーブル操作のデータベース読み取りを削減し、ストレージおよび共有ポリシーの検証を改善しました。",
+      "アカウントプロフィールの表示を改善し、全体的な安定性を向上させました。"
     ]
   }
 }

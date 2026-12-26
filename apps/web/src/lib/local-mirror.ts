@@ -1,4 +1,8 @@
+import { compareMemoTitleOrder } from "@edgeever/shared/memo-title";
+import { materializeTableChanges } from "@/lib/table-sync";
+import { clearAiBodyDraftScope } from "./ai-body-draft-store";
 import {
+  DEFAULT_MEMO_TITLE,
   createExcerpt,
   docToMarkdown,
   docToText,
@@ -7,33 +11,78 @@ import {
   markdownToDoc,
   mergeMemoDocs,
   getDiagramSummary,
+  getImageOnlyDocumentImages,
   getInfographicSummary,
   getPosterSummary,
+  getWhiteboardSummary,
   getTableSummary,
-  getNotebookDescendantIds,
+  getTablePageField,
+  parseTableDocumentMetadata,
+  excludedNotebookIds,
+  resolveMemoListScope,
   resolveMemoContentDoc,
   resolveMergedMemoTitle,
   type MemoDetail,
-  type MemoRevision,
+  type MemoListScope,
   type MemoSummary,
-  type MemoTemplate,
   type Notebook,
-  type ResourceListItem,
   type TagSummary,
   type TiptapDoc,
 } from "@edgeever/shared";
+import {
+  buildClientSearchPlan,
+  filterAndRankByClientSearchPlan,
+} from "@edgeever/shared/search-segmentation";
 import { liveQuery } from "dexie";
 import type { MemoFilterMode, MemoSortMode } from "@/lib/app-helpers";
 import { api, type SyncChangesResponse } from "@/lib/api";
-import { localDb, selectNewestLocalDraft, type LocalDraft, type LocalMemo, type LocalNotebook, type LocalResource, type LocalRevision } from "@/lib/local-db";
-import { cacheLocalResourceBytes, localResourceUrl, removeCachedLocalResourceBytes } from "@/lib/local-resource-cache";
-import { NotebookNotEmptyError, notebooksBlockedByPendingDeletes } from "@/lib/notebook-delete";
+import { localDb, selectNewestLocalDraft, type LocalDraft, type LocalMemo, type LocalNotebook } from "@/lib/local-db";
+import { removeCachedLocalResourceBytes } from "@/lib/local-resource-cache";
 import { isBrowserOffline } from "@/lib/network-status";
 import { parseTagsText } from "@/lib/utils";
 import { createClientUuid } from "@/lib/client-id";
+import {
+  getLocalNotebook,
+  isProtectedInboxNotebook,
+  readNotebookSyncGuards,
+  reconcileLocalNotebooks,
+} from "@/lib/local-mirror-entities";
+
+export {
+  createLocalNotebook,
+  createLocalResource,
+  createLocalTemplate,
+  deleteLocalNotebook,
+  deleteLocalNotebookTree,
+  deleteLocalResource,
+  deleteLocalTemplate,
+  getLocalMemoRevision,
+  getLocalNotebook,
+  getLocalResource,
+  listLocalMemoRevisions,
+  listLocalNotebooks,
+  listLocalResources,
+  listLocalTemplates,
+  putLocalMemoRevisions,
+  putLocalNotebook,
+  putLocalResource,
+  putLocalTemplate,
+  readNotebookSyncGuards,
+  reconcileLocalNotebooks,
+  renameLocalResource,
+  replaceLocalResource,
+  replaceLocalResources,
+  updateLocalNotebook,
+  updateLocalTemplate,
+} from "@/lib/local-mirror-entities";
 
 export type LocalMemoListParams = {
+  scope?: MemoListScope;
   notebookId?: string | null;
+  hideRowPages?: boolean;
+  includeTotal?: boolean;
+  /** Remote continuation token; local mirrors use offset instead. */
+  cursor?: string | null;
   notebookIds?: string[];
   q?: string;
   tag?: string;
@@ -46,7 +95,7 @@ export type LocalMemoListParams = {
 
 export type LocalMemoListResponse = {
   memos: MemoSummary[];
-  totalCount: number;
+  totalCount?: number;
   nextCursor: string | null;
 };
 
@@ -82,6 +131,7 @@ const toSummary = (memo: MemoDetail): MemoSummary => ({
   ...getDiagramSummary(memo.contentMarkdown),
   ...getInfographicSummary(memo.contentMarkdown),
   ...getPosterSummary(memo.contentMarkdown),
+  ...getWhiteboardSummary(memo.contentMarkdown),
   ...getTableSummary(memo.contentMarkdown),
   tags: memo.tags,
   isPinned: memo.isPinned,
@@ -94,21 +144,23 @@ const toSummary = (memo: MemoDetail): MemoSummary => ({
 });
 
 const replaceScope = async (scope: string, notebooks: Notebook[], memos: MemoDetail[]) => {
-  await localDb.transaction("rw", [localDb.notebooks, localDb.memos, localDb.revisions, localDb.resources], async () => {
+  await localDb.transaction("rw", [localDb.notebooks, localDb.memos, localDb.revisions, localDb.resources, localDb.syncQueue], async () => {
     const pendingLocalResources = (await localDb.resources.where("scope").equals(scope).toArray())
       .filter((resource) => resource.id.startsWith("local_resource_"));
-    await localDb.notebooks.where("scope").equals(scope).delete();
+    const guards = await readNotebookSyncGuards(scope);
+    await reconcileLocalNotebooks(scope, notebooks, guards.pendingDeleteIds, guards.pendingCreateIds, guards.pendingUpdateIds);
     await localDb.memos.where("scope").equals(scope).delete();
     await localDb.revisions.where("scope").equals(scope).delete();
     await localDb.resources.where("scope").equals(scope).delete();
-    await localDb.notebooks.bulkPut(notebooks.map((notebook) => ({ ...notebook, scope })));
     await localDb.memos.bulkPut(memos.map((memo) => ({ ...memo, scope })));
     await localDb.resources.bulkPut(pendingLocalResources);
   });
 };
 
 const applyChanges = async (scope: string, changes: SyncChangesResponse["changes"]) => {
-  await localDb.transaction("rw", [localDb.notebooks, localDb.memos], async () => {
+  await localDb.transaction("rw", [localDb.notebooks, localDb.memos, localDb.syncQueue], async () => {
+    const guards = changes.some((change) => change.entityType === "notebook")
+      ? await readNotebookSyncGuards(scope) : undefined;
     for (const change of changes) {
       if (change.entityType === "memo") {
         if (change.operation === "delete" || !change.memo) {
@@ -121,7 +173,7 @@ const applyChanges = async (scope: string, changes: SyncChangesResponse["changes
 
       if (change.operation === "delete" || !change.notebook) {
         await localDb.notebooks.delete([scope, change.entityId]);
-      } else {
+      } else if (!guards?.pendingUpdateIds.has(change.entityId) && !guards?.pendingDeleteIds.has(change.entityId)) {
         await localDb.notebooks.put({ ...change.notebook, scope });
       }
     }
@@ -172,7 +224,7 @@ const performSyncLocalMirror = async (scope: string) => {
   }
 
   let currentCursor = cursor;
-  let response = await api.syncChanges({ cursor: currentCursor, limit: CHANGE_PAGE_SIZE });
+  let response = await api.syncChanges({ cursor: currentCursor, limit: CHANGE_PAGE_SIZE, tableRecords: true });
 
   if (hasSyncStateReset(
     { cursor: currentCursor, syncIdentity: storedIdentity },
@@ -188,12 +240,13 @@ const performSyncLocalMirror = async (scope: string) => {
   }
 
   while (response.changes.length > 0) {
-    await applyChanges(scope, response.changes);
+    const changes = await materializeTableChanges(response.changes, (id) => localDb.memos.get([scope, id]));
+    await applyChanges(scope, changes);
     changed += response.changes.length;
     currentCursor = response.cursor;
     await setMeta(scope, SYNC_CURSOR_KEY, String(currentCursor));
     if (!response.hasMore) break;
-    response = await api.syncChanges({ cursor: currentCursor, limit: CHANGE_PAGE_SIZE });
+    response = await api.syncChanges({ cursor: currentCursor, limit: CHANGE_PAGE_SIZE, tableRecords: true });
   }
 
   if (response.syncIdentity) {
@@ -220,62 +273,98 @@ export const syncLocalMirror = (scope: string) => {
   return operation;
 };
 
-export const listLocalNotebooks = async (scope: string): Promise<{ notebooks: Notebook[] }> => {
-  const notebooks = await localDb.notebooks.where("scope").equals(scope).toArray();
-  const memos = await localDb.memos.where("scope").equals(scope).toArray();
-  const activeMemos = memos.filter((memo) => !memo.isDeleted);
-  const counts = new Map<string, { count: number; last: string | null }>();
+export type LocalMemoOrder = { key: string; ids: string[] };
 
-  for (const memo of activeMemos) {
-    const current = counts.get(memo.notebookId) ?? { count: 0, last: null };
-    current.count += 1;
-    if (!current.last || memo.updatedAt > current.last) current.last = memo.updatedAt;
-    counts.set(memo.notebookId, current);
-  }
-
-  return {
-    notebooks: notebooks
-      .sort((left, right) => left.sortOrder - right.sortOrder || left.name.localeCompare(right.name))
-      .map(({ scope: _scope, ...notebook }) => ({
-        ...notebook,
-        memoCount: counts.get(notebook.id)?.count ?? 0,
-        lastMemoUpdatedAt: counts.get(notebook.id)?.last ?? null,
-      })),
-  };
-};
-
-export const listLocalMemos = async (scope: string, params: LocalMemoListParams): Promise<LocalMemoListResponse> => {
-  let memos = await localDb.memos.where("scope").equals(scope).toArray();
+export const listLocalMemos = async (
+  scope: string, params: LocalMemoListParams, order?: LocalMemoOrder,
+): Promise<LocalMemoListResponse> => {
+  const listScope = resolveMemoListScope(params);
+  const notebooks = listScope ? await localDb.notebooks.where("scope").equals(scope).toArray() : [];
+  const excluded = new Set(excludedNotebookIds(listScope, notebooks));
   const notebookIds = params.notebookIds ?? (params.notebookId ? [params.notebookId] : null);
-  const q = params.q?.trim().toLocaleLowerCase();
   const tag = params.tag?.trim().toLocaleLowerCase();
+  const offset = Math.max(0, params.offset ?? 0);
+  const limit = params.limit ?? 50;
+  const hideRows = params.hideRowPages && (listScope || notebookIds?.length) && !params.trash && !tag && !params.q?.trim();
+  const sources = new Map<string, LocalMemo>();
+  const enabled = new Map<string, boolean>();
+  const hasEntry = (id: string) => {
+    if (!enabled.has(id)) enabled.set(id, Boolean(getTablePageField(parseTableDocumentMetadata(sources.get(id)?.contentMarkdown))));
+    return enabled.get(id);
+  };
+  const pageResult = (page: LocalMemo[], totalCount: number) => ({
+    memos: page.map(memo => {
+      const parent = memo.rowPage && sources.get(memo.rowPage.tableId);
+      const summary = toSummary(memo);
+      if (parent && !parent.isDeleted) summary.rowSource = { id: parent.id, title: parent.title };
+      return summary;
+    }),
+    ...(params.includeTotal === false ? {} : { totalCount }),
+    nextCursor: offset + page.length < totalCount ? String(offset + page.length) : null,
+  });
 
-  memos = memos.filter((memo) => {
+  const matches = (memo: LocalMemo) => {
     if (memo.isDeleted !== Boolean(params.trash)) return false;
+    if (hideRows && memo.rowPage && hasEntry(memo.rowPage.tableId)) return false;
+    if (excluded.has(memo.notebookId)) return false;
     if (notebookIds?.length && !notebookIds.includes(memo.notebookId)) return false;
     if (tag && !memo.tags.some((memoTag) => memoTag.toLocaleLowerCase() === tag)) return false;
     if (params.filter === "tagged" && memo.tags.length === 0) return false;
     if (params.filter === "untagged" && memo.tags.length > 0) return false;
     if (params.filter === "pinned" && !memo.isPinned) return false;
-    if (q && ![memo.title, memo.excerpt, memo.contentText, memo.tags.join(" ")].some((value) => value?.toLocaleLowerCase().includes(q))) return false;
     return true;
-  });
-
-  memos.sort((left, right) => {
-    if (params.trash) return (right.deletedAt ?? "").localeCompare(left.deletedAt ?? "") || right.id.localeCompare(left.id);
-    if (params.sort === "created-desc") return right.createdAt.localeCompare(left.createdAt) || right.id.localeCompare(left.id);
-    if (params.sort === "title-asc") return (left.title || left.excerpt).localeCompare(right.title || right.excerpt, "zh-CN") || right.updatedAt.localeCompare(left.updatedAt);
-    return Number(right.isPinned) - Number(left.isPinned) || right.updatedAt.localeCompare(left.updatedAt) || right.id.localeCompare(left.id);
-  });
-
-  const totalCount = memos.length;
-  const offset = Math.max(0, params.offset ?? 0);
-  const page = memos.slice(offset, offset + (params.limit ?? 50));
-  return {
-    memos: page.map(toSummary),
-    totalCount,
-    nextCursor: offset + page.length < totalCount ? String(offset + page.length) : null,
   };
+
+  // Keep only the ordered IDs between pages. A first-page refresh always rebuilds the order.
+  const orderKey = (listScope || hideRows)
+    && JSON.stringify([scope, listScope, notebookIds, params.sort, params.filter, hideRows, ...excluded]);
+  if (order && order.key === orderKey && offset > 0) {
+    const keys = order.ids.slice(offset, offset + limit).map((id): [string, string] => [scope, id]);
+    const page = await localDb.memos.bulkGet(keys);
+    const ids = new Set(page.flatMap(memo => memo?.rowPage ? [memo.rowPage.tableId] : []));
+    if (ids.size) {
+      const parents = await localDb.memos.bulkGet(Array.from(ids, (id): [string, string] => [scope, id]));
+      for (const parent of parents) if (parent && !parent.isDeleted) sources.set(parent.id, parent);
+    }
+    if (page.every((memo): memo is LocalMemo => Boolean(memo && matches(memo)))) {
+      return pageResult(page, order.ids.length);
+    }
+  }
+  const all = await localDb.memos.where("scope").equals(scope).toArray();
+  enabled.clear();
+  sources.clear();
+  for (const memo of all) if (!memo.isDeleted) sources.set(memo.id, memo);
+  let memos = all.filter(matches);
+
+  const compareMemos = (left: LocalMemo, right: LocalMemo) => {
+    if (params.trash) return (right.deletedAt ?? "").localeCompare(left.deletedAt ?? "") || right.id.localeCompare(left.id);
+    if (left.isPinned !== right.isPinned) return left.isPinned ? -1 : 1;
+    if (params.sort === "created-desc") return right.createdAt.localeCompare(left.createdAt) || right.id.localeCompare(left.id);
+    if (params.sort === "created-asc") return left.createdAt.localeCompare(right.createdAt) || left.id.localeCompare(right.id);
+    if (params.sort === "updated-asc") return left.updatedAt.localeCompare(right.updatedAt) || left.id.localeCompare(right.id);
+    if (params.sort === "title-asc" || params.sort === "title-desc") {
+      return compareMemoTitleOrder(left, right, params.sort);
+    }
+    return right.updatedAt.localeCompare(left.updatedAt) || right.id.localeCompare(left.id);
+  };
+
+  if (params.q?.trim()) {
+    const plan = buildClientSearchPlan(params.q);
+    memos = filterAndRankByClientSearchPlan(
+      memos,
+      plan,
+      (memo) => `${memo.title || DEFAULT_MEMO_TITLE} ${memo.excerpt ?? ""} ${memo.contentText ?? ""} ${memo.tags.join(" ")}`.toLocaleLowerCase(),
+      compareMemos,
+    ).items;
+  } else {
+    memos.sort(compareMemos);
+  }
+
+  if (order && orderKey) {
+    order.key = orderKey;
+    order.ids = memos.map((memo) => memo.id);
+  }
+  return pageResult(memos.slice(offset, offset + limit), memos.length);
 };
 
 export const getLocalMemo = async (scope: string, memoId: string) => {
@@ -289,7 +378,8 @@ export const putLocalMemo = async (scope: string, memo: MemoDetail) => {
   await localDb.memos.put({ ...memo, scope });
 };
 
-export const isLocalMemoId = (memoId: string) => memoId.startsWith("local_");
+export const isLocalMemoId = (memoId: string) =>
+  memoId.startsWith("local_") || memoId.startsWith("memo_local_");
 
 export const createLocalMemo = async (
   scope: string,
@@ -435,265 +525,11 @@ export const putLocalMemoUpdate = async (
     contentJson: input.contentJson,
     contentMarkdown: input.contentMarkdown ?? docToMarkdown(input.contentJson),
     contentText,
+    sharedTableRevision: undefined,
     updatedAt: new Date().toISOString(),
   };
   await putLocalMemo(scope, updatedMemo);
   return updatedMemo;
-};
-
-export const putLocalNotebook = async (scope: string, notebook: Notebook) => {
-  await localDb.notebooks.put({ ...notebook, scope });
-};
-
-export const listLocalMemoRevisions = async (scope: string, memoId: string): Promise<{ revisions: MemoRevision[] }> => {
-  const revisions = await localDb.revisions.where("scope").equals(scope).toArray();
-  return {
-    revisions: revisions
-      .filter((revision) => revision.memoId === memoId)
-      .sort((left, right) => right.revision - left.revision || right.createdAt.localeCompare(left.createdAt))
-      .map(({ scope: _scope, ...revision }) => revision),
-  };
-};
-
-export const getLocalMemoRevision = async (scope: string, memoId: string, revisionId: string) => {
-  const revision = await localDb.revisions.get([scope, revisionId]);
-  if (!revision || revision.memoId !== memoId) return null;
-  const { scope: _scope, ...result } = revision;
-  return result;
-};
-
-export const putLocalMemoRevisions = async (scope: string, revisions: MemoRevision[]) => {
-  await localDb.revisions.bulkPut(revisions.map((revision): LocalRevision => ({ ...revision, scope })));
-};
-
-const getResourceSummary = (resources: ResourceListItem[]) => ({
-  totalCount: resources.length,
-  totalBytes: resources.reduce((total, resource) => total + resource.byteSize, 0),
-  imageCount: resources.filter((resource) => resource.kind === "image").length,
-  attachmentCount: resources.filter((resource) => resource.kind === "attachment").length,
-});
-
-export const listLocalResources = async (scope: string): Promise<{ resources: ResourceListItem[]; summary: ReturnType<typeof getResourceSummary> }> => {
-  const stored = await localDb.resources.where("scope").equals(scope).sortBy("updatedAt");
-  const resources = stored.reverse().map(({ scope: _scope, ...resource }) => resource);
-  return { resources, summary: getResourceSummary(resources) };
-};
-
-export const replaceLocalResources = async (scope: string, resources: ResourceListItem[]) => {
-  await localDb.transaction("rw", localDb.resources, async () => {
-    const pendingLocalResources = (await localDb.resources.where("scope").equals(scope).toArray())
-      .filter((resource) => resource.id.startsWith("local_resource_"));
-    await localDb.resources.where("scope").equals(scope).delete();
-    await localDb.resources.bulkPut([
-      ...resources.map((resource): LocalResource => ({ ...resource, scope })),
-      ...pendingLocalResources,
-    ]);
-  });
-};
-
-export const putLocalResource = async (scope: string, resource: ResourceListItem) => {
-  await localDb.resources.put({ ...resource, scope });
-};
-
-export const renameLocalResource = async (scope: string, resourceId: string, filename: string) => {
-  const resource = await localDb.resources.get([scope, resourceId]);
-  if (!resource) return;
-  await localDb.resources.put({ ...resource, filename, updatedAt: new Date().toISOString() });
-};
-
-export const deleteLocalResource = async (scope: string, resourceId: string) => {
-  const resource = await localDb.resources.get([scope, resourceId]);
-  if (!resource) return;
-  await localDb.resources.delete([scope, resourceId]);
-  await removeCachedLocalResourceBytes(resource.url);
-};
-
-export const createLocalResource = async (scope: string, memoId: string, file: File) => {
-  const now = new Date().toISOString();
-  const id = `local_resource_${createClientUuid()}`;
-  const url = localResourceUrl(id);
-  await cacheLocalResourceBytes(url, file);
-  const resource: ResourceListItem = {
-    id,
-    memoId,
-    originalMemoId: null,
-    kind: file.type.startsWith("image/") ? "image" : "attachment",
-    mimeType: file.type || null,
-    filename: file.name,
-    byteSize: file.size,
-    sha256: null,
-    width: null,
-    height: null,
-    createdAt: now,
-    updatedAt: now,
-    url,
-    memoTitle: null,
-    memoExcerpt: null,
-    memoDeleted: false,
-  };
-  await putLocalResource(scope, resource);
-  return resource;
-};
-
-export const replaceLocalResource = async (scope: string, localResourceId: string, resource: ResourceListItem) => {
-  const current = await localDb.resources.get([scope, localResourceId]);
-  if (current) await localDb.resources.delete([scope, localResourceId]);
-  await putLocalResource(scope, resource);
-  if (current) await removeCachedLocalResourceBytes(current.url);
-};
-
-export const getLocalNotebook = async (scope: string, notebookId: string) => {
-  const notebook = await localDb.notebooks.get([scope, notebookId]);
-  if (!notebook) return null;
-  const { scope: _scope, ...result } = notebook;
-  return result;
-};
-
-export const updateLocalNotebook = async (scope: string, notebookId: string, input: Partial<Pick<Notebook, "name" | "parentId" | "sortOrder">>) => {
-  const notebook = await getLocalNotebook(scope, notebookId);
-  if (!notebook) return null;
-  const updated = { ...notebook, ...input, updatedAt: new Date().toISOString() };
-  await putLocalNotebook(scope, updated);
-  return updated;
-};
-
-export const deleteLocalNotebook = async (scope: string, notebookId: string) => {
-  const notebook = await getLocalNotebook(scope, notebookId);
-  if (!notebook) return false;
-  await localDb.notebooks.delete([scope, notebookId]);
-  return true;
-};
-
-const isProtectedInboxNotebook = (notebook: Pick<Notebook, "id" | "slug">) =>
-  notebook.slug === "inbox" || notebook.id === "nb_inbox" || notebook.id.endsWith("_inbox");
-
-// Removes the notebook and its empty descendants. Ids are leaves-first so a
-// server that still deletes one notebook at a time can apply them in order.
-export const deleteLocalNotebookTree = async (scope: string, notebookId: string) => {
-  const { notebooks } = await listLocalNotebooks(scope);
-  const ids = getNotebookDescendantIds(notebooks, notebookId);
-  const idSet = new Set(ids);
-  const selected = notebooks.filter((notebook) => idSet.has(notebook.id));
-  if (selected.length === 0) return [notebookId];
-  if (selected.some((notebook) => notebook.memoCount > 0)) throw new NotebookNotEmptyError();
-  if (selected.some((notebook) => isProtectedInboxNotebook(notebook))) throw new Error("inbox_not_deletable");
-  await Promise.all(selected.map((notebook) => localDb.notebooks.delete([scope, notebook.id])));
-  return [...ids].reverse();
-};
-
-export const readNotebookSyncGuards = async (scope: string) => {
-  const items = (await localDb.syncQueue.where("status").anyOf("pending", "syncing", "error").toArray())
-    .filter((item) => item.scope === scope);
-  const pendingDeleteIds = new Set<string>();
-  const pendingCreateIds = new Set<string>();
-  for (const item of items) {
-    if (item.kind === "notebook.create") {
-      pendingCreateIds.add(item.memoId);
-      const temporaryId = (item.payload as { temporaryId?: unknown }).temporaryId;
-      if (typeof temporaryId === "string" && temporaryId.length > 0) pendingCreateIds.add(temporaryId);
-    }
-    if (item.kind !== "notebook.delete" || (item.status !== "pending" && item.status !== "syncing")) continue;
-    const payload = item.payload as { notebookId?: unknown; notebookIds?: unknown };
-    if (typeof payload.notebookId === "string") pendingDeleteIds.add(payload.notebookId);
-    if (Array.isArray(payload.notebookIds)) {
-      for (const id of payload.notebookIds) {
-        if (typeof id === "string" && id.length > 0) pendingDeleteIds.add(id);
-      }
-    }
-    if (item.memoId) pendingDeleteIds.add(item.memoId);
-  }
-  return { pendingDeleteIds, pendingCreateIds };
-};
-
-export const reconcileLocalNotebooks = async (
-  scope: string,
-  remoteNotebooks: Notebook[],
-  pendingDeleteIds: ReadonlySet<string>,
-  pendingCreateIds: ReadonlySet<string>,
-) => {
-  const blocked = notebooksBlockedByPendingDeletes(remoteNotebooks, pendingDeleteIds);
-  const remoteIds = new Set(remoteNotebooks.map((notebook) => notebook.id));
-  const keep = (notebook: { id: string }) => {
-    if (pendingDeleteIds.has(notebook.id) || blocked.has(notebook.id)) return false;
-    if (remoteIds.has(notebook.id)) return true;
-    return pendingCreateIds.has(notebook.id) || notebook.id.startsWith("local_");
-  };
-
-  await localDb.transaction("rw", localDb.notebooks, async () => {
-    const local = await localDb.notebooks.where("scope").equals(scope).toArray();
-    for (const notebook of local) {
-      if (!keep(notebook)) await localDb.notebooks.delete([scope, notebook.id]);
-    }
-    for (const notebook of remoteNotebooks) {
-      if (keep(notebook)) await localDb.notebooks.put({ ...notebook, scope });
-    }
-  });
-};
-
-export const createLocalNotebook = async (scope: string, input: { name: string; parentId?: string | null }) => {
-  const now = new Date().toISOString();
-  const notebook: Notebook = {
-    id: `local_${createClientUuid()}`,
-    parentId: input.parentId ?? null,
-    name: input.name.trim(),
-    slug: null,
-    icon: null,
-    color: null,
-    sortOrder: 0,
-    memoCount: 0,
-    lastMemoUpdatedAt: null,
-    createdAt: now,
-    updatedAt: now,
-  };
-  await putLocalNotebook(scope, notebook);
-  return notebook;
-};
-
-export const createLocalTemplate = async (scope: string, input: { name: string; description?: string | null; title?: string | null; contentMarkdown?: string; tags?: string[] }) => {
-  const now = new Date().toISOString();
-  const contentMarkdown = input.contentMarkdown ?? "";
-  const template: MemoTemplate = {
-    id: `local_${createClientUuid()}`,
-    name: input.name.trim(),
-    description: input.description ?? null,
-    title: input.title ?? null,
-    contentJson: markdownToDoc(contentMarkdown),
-    contentMarkdown,
-    tags: input.tags ?? [],
-    createdAt: now,
-    updatedAt: now,
-  };
-  await putLocalTemplate(scope, template);
-  return template;
-};
-
-export const updateLocalTemplate = async (scope: string, templateId: string, input: Partial<Omit<MemoTemplate, "id" | "createdAt" | "updatedAt" | "contentJson">> & { contentMarkdown?: string }) => {
-  const current = (await localDb.templates.get([scope, templateId]));
-  if (!current) return null;
-  const contentMarkdown = input.contentMarkdown ?? current.contentMarkdown;
-  const { scope: _scope, ...template } = current;
-  const updated: MemoTemplate = {
-    ...template,
-    ...input,
-    contentMarkdown,
-    contentJson: input.contentMarkdown === undefined ? current.contentJson : markdownToDoc(contentMarkdown),
-    updatedAt: new Date().toISOString(),
-  };
-  await putLocalTemplate(scope, updated);
-  return updated;
-};
-
-export const listLocalTemplates = async (scope: string): Promise<{ templates: MemoTemplate[] }> => {
-  const templates = await localDb.templates.where("scope").equals(scope).sortBy("updatedAt");
-  return { templates: templates.reverse().map(({ scope: _scope, ...template }) => template) };
-};
-
-export const putLocalTemplate = async (scope: string, template: MemoTemplate) => {
-  await localDb.templates.put({ ...template, scope });
-};
-
-export const deleteLocalTemplate = async (scope: string, templateId: string) => {
-  await localDb.templates.delete([scope, templateId]);
 };
 
 export const listLocalTags = async (scope: string): Promise<{ tags: TagSummary[] }> => {
@@ -775,7 +611,7 @@ export const mergeLocalMemos = async (scope: string, input: { memoIds: string[];
   if (sources.length < 2) return null;
   const sourceDocs = sources.map((memo) => {
     const doc = resolveMemoContentDoc(memo.contentJson, memo.contentMarkdown);
-    if (!docToText(doc).trim() && memo.contentText.trim()) {
+    if (!docToText(doc).trim() && memo.contentText.trim() && !getImageOnlyDocumentImages(doc)) {
       throw new Error("Source note content could not be recovered safely. Merge was cancelled.");
     }
     return doc;
@@ -824,8 +660,12 @@ export const deleteLocalMemo = async (scope: string, memoId: string, permanent =
 export const restoreLocalMemo = async (scope: string, memoId: string) => {
   const memo = await getLocalMemo(scope, memoId);
   if (!memo) return;
+  const notebook = await getLocalNotebook(scope, memo.notebookId);
+  const inbox = notebook ? null : await localDb.notebooks.where("scope").equals(scope)
+    .filter(isProtectedInboxNotebook).first();
   await putLocalMemo(scope, {
     ...memo,
+    notebookId: inbox?.id ?? memo.notebookId,
     isDeleted: false,
     deletedAt: null,
     updatedAt: new Date().toISOString(),
@@ -851,6 +691,8 @@ export const clearLocalScope = async (scope: string) => {
   await Promise.all(scopedResources
     .filter((resource) => resource.id.startsWith("local_resource_"))
     .map((resource) => removeCachedLocalResourceBytes(resource.url)));
+  // Unapplied AI body drafts live in their own database (#652 PR B).
+  await clearAiBodyDraftScope(scope);
 };
 
 export type { LocalMemo, LocalNotebook };

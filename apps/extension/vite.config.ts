@@ -30,7 +30,7 @@ export default defineConfig({
 
         // chrome.scripting.executeScript({ files }) loads classic scripts, so
         // capture must not inherit Vite's shared ESM chunks.
-        for (const name of ["capture", "capture-platform", "social-target"]) {
+        for (const name of ["capture", "capture-platform", "capture-tweet", "social-target"]) {
           const capture = await buildStandaloneScript({
             entryPoints: [fileURLToPath(new URL(`./src/${name}.ts`, import.meta.url))],
             outfile: `${name}.js`,
@@ -54,6 +54,15 @@ export default defineConfig({
           .map((item) => item.type === "asset" ? typeof item.source === "string" ? item.source : new TextDecoder().decode(item.source) : "")
           .join("\n");
         if (!themeStyles) throw new Error("Missing compiled extension theme for shadow notifications");
+        const region = await buildStandaloneScript({
+          entryPoints: [fileURLToPath(new URL("./src/region-clip.ts", import.meta.url))],
+          bundle: true, format: "iife", platform: "browser", target: "es2022", minify: true, write: false,
+          jsx: "automatic",
+          define: { "process.env.NODE_ENV": '"production"', __CLIP_REGION_CSS__: JSON.stringify(themeStyles) },
+          legalComments: "eof",
+        });
+        this.emitFile({ type: "asset", fileName: "assets/region-clip.js", source: region.outputFiles[0].contents });
+        this.emitFile({ type: "asset", fileName: "THIRD_PARTY_NOTICES.txt", source: await readFile(new URL("./THIRD_PARTY_NOTICES.md", import.meta.url), "utf8") });
         const feedback = await buildStandaloneScript({
           entryPoints: [fileURLToPath(new URL("./src/ui/clip-feedback.tsx", import.meta.url))],
           bundle: true, format: "iife", platform: "browser", target: "es2022", minify: true, write: false,
@@ -96,7 +105,6 @@ export default defineConfig({
         "zhihu-save": fileURLToPath(new URL("./zhihu-save.html", import.meta.url)),
         background: fileURLToPath(new URL("./src/background.ts", import.meta.url)),
         "capture-image": fileURLToPath(new URL("./src/capture-image.ts", import.meta.url)),
-        "capture-tweet": fileURLToPath(new URL("./src/capture-tweet.ts", import.meta.url)),
         "capture-github": fileURLToPath(new URL("./src/capture-github.ts", import.meta.url)),
         "capture-xhs": fileURLToPath(new URL("./src/capture-xhs.ts", import.meta.url)),
         "capture-zhihu": fileURLToPath(new URL("./src/capture-zhihu.ts", import.meta.url)),

@@ -1,41 +1,41 @@
-import { describe, expect, test } from "bun:test";
-import { renderMermaidSVG } from "beautiful-mermaid";
+import { expect, test } from "bun:test";
+import { readFileSync } from "node:fs";
 import mermaid from "mermaid";
-import { renderMermaidWithFallback } from "./mermaid-renderer";
+import { MermaidRenderSkippedError, renderThemedMermaidSvg } from "./mermaid-renderer.ts";
 
-const GANTT_SOURCE = `gantt
-  dateFormat YYYY-MM-DD
-  section Web
-  Compatibility fallback :fallback, 2026-07-30, 1d`;
+test("official Mermaid accepts an implicit flowchart direction and reads the diagram configuration", async () => {
+  const source = `%%{init: {"flowchart": {"curve": "linear"}}}%%
+flowchart
+  A --> B`;
 
-describe("Mermaid renderer fallback", () => {
-  test("always uses the compact renderer when it supports the diagram", async () => {
-    let officialRenderCount = 0;
-    const svg = await renderMermaidWithFallback({
-      renderBeautiful: () => '<svg data-renderer="beautiful"></svg>',
-      renderOfficial: () => {
-        officialRenderCount += 1;
-        return '<svg data-renderer="mermaid"></svg>';
-      },
-    });
-
-    expect(officialRenderCount).toBe(0);
-    expect(svg).toContain('data-renderer="beautiful"');
+  expect(await mermaid.parse(source)).toMatchObject({
+    diagramType: "flowchart-v2",
+    config: { flowchart: { curve: "linear" } },
   });
+});
 
-  test("uses the official renderer for a valid Gantt diagram unsupported by beautiful-mermaid", async () => {
-    expect(await mermaid.parse(GANTT_SOURCE, { suppressErrors: true })).toBeTruthy();
-
-    let officialRenderCount = 0;
-    const svg = await renderMermaidWithFallback({
-      renderBeautiful: () => renderMermaidSVG(GANTT_SOURCE),
-      renderOfficial: () => {
-        officialRenderCount += 1;
-        return '<svg data-renderer="mermaid"></svg>';
+test("renderThemedMermaidSvg skips queued work when shouldStart returns false", async () => {
+  await expect(
+    renderThemedMermaidSvg("graph TD\n  A --> B", {
+      palette: {
+        bg: "#ffffff",
+        fg: "#0f172a",
+        line: "#64748b",
+        accent: "#16a06e",
+        muted: "#64748b",
+        surface: "#f8fafc",
+        border: "#cbd5e1",
       },
-    });
+      font: "Inter, sans-serif",
+      padding: 24,
+      shouldStart: () => false,
+    }),
+  ).rejects.toBeInstanceOf(MermaidRenderSkippedError);
+});
 
-    expect(officialRenderCount).toBe(1);
-    expect(svg).toContain('data-renderer="mermaid"');
-  });
+test("MermaidCodeBlock gates off-screen rendering behind IntersectionObserver", () => {
+  const source = readFileSync(new URL("../components/MermaidCodeBlock.tsx", import.meta.url), "utf8");
+  expect(source).toContain("IntersectionObserver");
+  expect(source).toContain("MermaidRenderSkippedError");
+  expect(source).toContain("shouldStart");
 });

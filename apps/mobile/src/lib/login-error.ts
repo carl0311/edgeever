@@ -1,102 +1,205 @@
-import { ApiRequestError } from "@edgeever/client";
-import { translateMobileText } from "./mobile-locale";
+import { ApiRequestError } from "@edgeever/client/mobile";
+import { translateMobileText, getMobileCatalog, formatMobileCopy, type MobileLocale } from "./mobile-locale";
 
-export type MobileLoginLocale = "zh-CN" | "en-US" | "ja" | "pl";
+export type MobileLoginLocale = MobileLocale;
 
 export const MISSING_MOBILE_SESSION_MESSAGE = "登录成功但服务端没有返回移动端会话。请确认服务端已更新到支持 App 登录的版本。";
+
+const MAX_TRANSPORT_DETAIL_LENGTH = 140;
 
 const appendDiagnostics = (
   message: string,
   diagnosticCode: string,
-  rayId?: string,
-) => `${message}\n${diagnosticCode}${rayId ? ` · Ray ID: ${rayId}` : ""}`;
+  options?: { rayId?: string; detail?: string },
+) => {
+  const parts = [diagnosticCode];
+  if (options?.rayId) {
+    parts.push(`Ray ID: ${options.rayId}`);
+  }
+  if (options?.detail) {
+    parts.push(options.detail);
+  }
+  return `${message}\n${parts.join(" · ")}`;
+};
+
+const GENERIC_TRANSPORT_MESSAGES = new Set([
+  "failed to fetch",
+  "network request failed",
+  "load failed",
+  "fetch failed",
+]);
+
+const collectErrorText = (error: unknown, depth = 0): string[] => {
+  if (depth > 2 || !(error instanceof Error)) {
+    return [];
+  }
+  const messages: string[] = [];
+  if (error.message.trim()) {
+    messages.push(error.message.trim());
+  }
+  const cause = (error as Error & { cause?: unknown }).cause;
+  if (cause && cause !== error) {
+    messages.push(...collectErrorText(cause, depth + 1));
+  }
+  return messages;
+};
+
+const isTransportError = (error: unknown): error is Error => {
+  if (error instanceof TypeError) {
+    return true;
+  }
+  if (!(error instanceof Error)) {
+    return false;
+  }
+  if (error.name === "FetchError" || error.constructor?.name === "FetchError") {
+    return true;
+  }
+  return /^fetch failed(?::|\b)/i.test(error.message.trim());
+};
+
+const sanitizeTransportDetail = (raw: string): string | undefined => {
+  let detail = raw
+    .replace(/^fetch failed:\s*/i, "")
+    .replace(/\bssl=0x[0-9a-f]+:\s*/gi, "")
+    .replace(/\b0x[0-9a-f]{6,}\b/gi, "<ptr>")
+    .replace(/(https?:\/\/)[^/\s@]+@/gi, "$1")
+    .replace(/(https?:\/\/[^\s?]+)\?[^\s]*/gi, "$1")
+    .replace(/\s+/g, " ")
+    .trim();
+
+  if (!detail || GENERIC_TRANSPORT_MESSAGES.has(detail.toLowerCase())) {
+    return undefined;
+  }
+
+  if (detail.length > MAX_TRANSPORT_DETAIL_LENGTH) {
+    detail = `${detail.slice(0, MAX_TRANSPORT_DETAIL_LENGTH - 1).trimEnd()}…`;
+  }
+
+  return detail;
+};
+
+type TransportErrorKind =
+  | { key: "cleartextNotPermitted"; code: "cleartext_not_permitted" }
+  | { key: "tlsCertificateError"; code: "tls_certificate_error" }
+  | { key: "networkTimeout"; code: "network_timeout" }
+  | { key: "dnsLookupFailed"; code: "dns_lookup_failed" }
+  | { key: "connectionRefused"; code: "connection_refused" }
+  | { key: "connectionReset"; code: "connection_reset" }
+  | { key: "unreachable"; code: "network_unreachable" };
+
+const classifyTransportError = (combinedText: string): TransportErrorKind => {
+  if (/\bcleartext\b/i.test(combinedText)) {
+    return { key: "cleartextNotPermitted", code: "cleartext_not_permitted" };
+  }
+  if (
+    /certpathvalidatorexception|trust anchor|certificateexception|sslpeerunverifiedexception|hostname\b.*not verified|certificate verify failed|unable to get local issuer certificate|self[- ]signed|certificate.*(?:expired|not yet valid|invalid|untrusted)|pkix path|unknown_certificate_verification_error|cert_has_expired|depth_zero_self_signed_cert|unable_to_verify_leaf_signature/i.test(
+      combinedText,
+    )
+  ) {
+    return { key: "tlsCertificateError", code: "tls_certificate_error" };
+  }
+  if (
+    /sockettimeoutexception|\btimed out\b|\btimeout\b|\betimedout\b|failed to connect to .* after \d+\s*ms/i.test(
+      combinedText,
+    )
+  ) {
+    return { key: "networkTimeout", code: "network_timeout" };
+  }
+  if (
+    /unknownhostexception|unable to resolve host|no address associated with hostname|\benotfound\b|\beai_again\b|\beai_nodata\b|dns lookup failed/i.test(
+      combinedText,
+    )
+  ) {
+    return { key: "dnsLookupFailed", code: "dns_lookup_failed" };
+  }
+  if (/\beconnrefused\b|connection refused/i.test(combinedText)) {
+    return { key: "connectionRefused", code: "connection_refused" };
+  }
+  if (
+    /connection reset|\beconnreset\b|connection closed by peer|eofexception|unexpected end of stream|unexpected eof|sslhandshakeexception|sslprotocolexception|sslexception|i\/o error during system call|software caused connection abort|broken pipe|\bepipe\b|\beconnaborted\b|handshake failed|socket closed|stream was reset/i.test(
+      combinedText,
+    )
+  ) {
+    return { key: "connectionReset", code: "connection_reset" };
+  }
+  return { key: "unreachable", code: "network_unreachable" };
+};
 
 export const formatMobileLoginError = (error: unknown, locale: MobileLoginLocale) => {
-  const english = locale !== "zh-CN";
-
   if (error instanceof ApiRequestError) {
     const rayId = error.responseDiagnostics?.rayId;
+    const diagnosticOptions = rayId ? { rayId } : undefined;
 
     if (error.responseDiagnostics?.cloudflareMitigated) {
       return appendDiagnostics(
-        english
-          ? "A Cloudflare browser challenge intercepted the login API. Ask the instance administrator to adjust the WAF Challenge rule for the API."
-          : "Cloudflare 人机验证拦截了登录接口。请实例管理员调整针对 API 的 WAF Challenge 规则。",
+        getMobileCatalog(locale).mobile.login.cloudflareChallenge,
         "cloudflare_challenge",
-        rayId,
+        diagnosticOptions,
       );
     }
     if (error.code === "auth_not_configured") {
       return appendDiagnostics(
-        english ? "Sign-in is not configured for this instance." : "这个实例还没有配置登录功能。",
+        getMobileCatalog(locale).mobile.login.authNotConfigured,
         "auth_not_configured",
-        rayId,
+        diagnosticOptions,
       );
     }
     if (error.code === "database_not_ready") {
       return appendDiagnostics(
-        english ? "The instance database is not ready." : "实例数据库尚未就绪。",
+        getMobileCatalog(locale).mobile.login.databaseNotReady,
         "database_not_ready",
-        rayId,
+        diagnosticOptions,
       );
     }
     if (error.code === "password_hash_invalid") {
       return appendDiagnostics(
-        english ? "The instance password configuration is invalid." : "实例的密码配置无效。",
+        getMobileCatalog(locale).mobile.login.invalidPasswordConfig,
         "password_hash_invalid",
-        rayId,
+        diagnosticOptions,
       );
     }
     if (error.code === "login_rate_limited" || error.status === 429) {
       return appendDiagnostics(
-        english ? "Too many sign-in attempts. Try again later." : "登录尝试次数过多，请稍后再试。",
+        getMobileCatalog(locale).mobile.login.rateLimited,
         "login_rate_limited",
-        rayId,
+        diagnosticOptions,
       );
     }
     if (error.code === "unauthorized" || error.status === 401) {
       return appendDiagnostics(
-        english ? "The username or password is incorrect." : "用户名或密码不正确。",
+        getMobileCatalog(locale).mobile.login.invalidCredentials,
         "invalid_credentials",
-        rayId,
+        diagnosticOptions,
       );
     }
     if (error.status === 404) {
       return appendDiagnostics(
-        english
-          ? "No EdgeEver API was found at this instance address."
-          : "该实例地址没有找到 EdgeEver API，请检查地址。",
+        getMobileCatalog(locale).mobile.login.apiNotFound,
         "edgeever_api_not_found",
-        rayId,
+        diagnosticOptions,
       );
     }
     if (error.status === 403) {
       const isEdgeEverApiError = error.responseDiagnostics?.isEdgeEverApiError;
       return appendDiagnostics(
         isEdgeEverApiError
-          ? (english ? "The instance rejected the login request." : "实例拒绝了登录请求。")
-          : (english
-            ? "A security policy blocked the request before it reached EdgeEver. Check Cloudflare Security Events, Access, WAF, or reverse-proxy rules."
-            : "登录请求在到达 EdgeEver 前被安全策略拦截。请检查 Cloudflare Security Events、Access、WAF 或反向代理规则。"),
+          ? getMobileCatalog(locale).mobile.login.loginRejected
+          : getMobileCatalog(locale).mobile.login.securityPolicyBlocked,
         isEdgeEverApiError ? error.code || "http_403" : "security_policy_blocked",
-        rayId,
+        diagnosticOptions,
       );
     }
     if (error.status >= 500) {
       return appendDiagnostics(
-        english
-          ? `The instance returned a server error (HTTP ${error.status}).`
-          : `实例服务异常（HTTP ${error.status}）。`,
+        formatMobileCopy(getMobileCatalog(locale).mobile.login.serverError, { status: error.status }),
         `http_${error.status}`,
-        rayId,
+        diagnosticOptions,
       );
     }
     return appendDiagnostics(
-      english
-        ? `The instance rejected the request (HTTP ${error.status}).`
-        : `实例拒绝了请求（HTTP ${error.status}）。`,
+      formatMobileCopy(getMobileCatalog(locale).mobile.login.requestRejected, { status: error.status }),
       error.code || `http_${error.status}`,
-      rayId,
+      diagnosticOptions,
     );
   }
 
@@ -104,26 +207,27 @@ export const formatMobileLoginError = (error: unknown, locale: MobileLoginLocale
     return appendDiagnostics(translateMobileText(error.message, locale), "mobile_session_missing");
   }
 
-  if (error instanceof TypeError) {
+  if (isTransportError(error)) {
+    const messages = collectErrorText(error);
+    const combinedText = messages.join(" ");
+    const classification = classifyTransportError(combinedText);
+    const detail = messages.map(sanitizeTransportDetail).find(Boolean);
     return appendDiagnostics(
-      english
-        ? "Unable to reach the instance. Check its address and your network connection."
-        : "无法连接实例，请检查实例地址和网络连接。",
-      "network_unreachable",
+      getMobileCatalog(locale).mobile.login[classification.key],
+      classification.code,
+      detail ? { detail } : undefined,
     );
   }
 
   if (error instanceof SyntaxError) {
     return appendDiagnostics(
-      english
-        ? "The server response is not a valid EdgeEver response."
-        : "服务端返回的内容不是有效的 EdgeEver 响应。",
+      getMobileCatalog(locale).mobile.login.invalidResponse,
       "invalid_instance_response",
     );
   }
 
   return appendDiagnostics(
-    english ? "Sign-in failed. Try again later." : "登录失败，请稍后再试。",
+    getMobileCatalog(locale).mobile.login.failed,
     "unexpected_login_error",
   );
 };

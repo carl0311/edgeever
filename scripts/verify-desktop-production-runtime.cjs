@@ -22,12 +22,16 @@ async function main() {
   assert.equal(esmZod.z.string().parse("packaged"), "packaged");
   const sdk = await import(pathToFileURL(resolveDependency("@agentclientprotocol/sdk")).href);
   assert.equal(typeof sdk.ClientSideConnection, "function");
+  const imgbed = await import(pathToFileURL(resolveDependency("@edgeever/image-host/imgbed")).href);
+  assert.equal(typeof imgbed.createImgBedClient, "function");
   const updater = appRequire(resolveDependency("electron-updater"));
   for (const name of ["MacUpdater", "NsisUpdater", "AppImageUpdater"]) {
     assert.equal(typeof updater[name], "function", `Missing updater: ${name}`);
   }
   const manager = await import(pathToFileURL(join(archive, "src/main/acp-adapter-manager.mjs")).href);
   assert.equal(typeof manager.createAcpAdapterManager, "function");
+  const { backgroundNodeExecutable } = await import(pathToFileURL(join(archive, "src/main/background-node.mjs")).href);
+  const nodeExecutable = backgroundNodeExecutable(process.execPath);
 
   const npmCli = join(dirname(resolveDependency("npm")), "bin/npm-cli.js");
   const npmRequire = createRequire(npmCli);
@@ -41,7 +45,7 @@ async function main() {
       writeFileSync(join(fixture, "package.json"), JSON.stringify({ name: "edgeever-packaging-fixture", version, main: "index.js" }));
       const tarball = join(root, `fixture-${version}.tgz`);
       await tar.c({ gzip: true, cwd: join(root, "fixture"), file: tarball }, ["package"]);
-      execFileSync(process.execPath, [npmCli, "install", "--prefix", join(root, "installed"),
+      execFileSync(nodeExecutable, [npmCli, "install", "--prefix", join(root, "installed"),
         "--cache", join(root, "cache"), "--offline", "--ignore-scripts", "--no-audit", "--no-fund",
         "--package-lock=false", tarball], {
         cwd: root,

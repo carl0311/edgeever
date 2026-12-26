@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import {
+  markdownToDoc,
   parseDiagramDocument,
   parseInfographicDocument,
   parsePosterDocument,
@@ -49,15 +50,26 @@ describe("demo seed catalog", () => {
       expect(infographicMemo).toBeDefined();
       const infographic = parseInfographicDocument(infographicMemo?.markdown);
       expect(infographic?.syntax).toContain("sequence-timeline-rounded-rect-node");
+      expect(infographic?.syntax).toContain("v2.30");
 
       const tableMemo = DEMO_SEED_MEMOS.find((c) => c.id === `memo_demo_table${suffix}`);
       expect(tableMemo).toBeDefined();
       const table = parseTableDocument(tableMemo?.markdown);
+      expect(table?.schemaVersion).toBe(3);
+      expect(table && "views" in table ? table.views.map((view) => view.id) : []).toEqual([
+        "default",
+        "view_gallery",
+        "view_board",
+        "view_list",
+        "view_calendar",
+        "view_chart",
+      ]);
       expect(table?.fields.length).toBeGreaterThan(0);
       expect(table?.records.length).toBeGreaterThan(0);
+      const fieldTypes = new Map((table?.fields ?? []).map((field) => [field.id, field.type]));
       for (const record of table?.records ?? []) {
-        for (const cellValue of Object.values(record.cells)) {
-          if (Array.isArray(cellValue)) {
+        for (const [fieldId, cellValue] of Object.entries(record.cells)) {
+          if (fieldTypes.get(fieldId) === "attachment" && Array.isArray(cellValue)) {
             for (const item of cellValue) {
               expect(item.resourceId).toBeDefined();
             }
@@ -76,6 +88,43 @@ describe("demo seed catalog", () => {
       expect(poster?.templateId).toBe("editorial");
       expect(poster?.elements.length).toBeGreaterThan(0);
       expect(poster?.copy?.title).toBeDefined();
+    }
+  });
+
+  test("keeps English demo poster headings on explicit catalog fonts with cross-platform width headroom", () => {
+    const posterMemo = DEMO_SEED_MEMOS.find((c) => c.id === "memo_demo_poster_en");
+    const poster = parsePosterDocument(posterMemo?.markdown);
+    expect(poster).toBeDefined();
+    const textElements = (poster?.elements ?? []).filter((element) => element.type === "text");
+    const byId = new Map(textElements.map((element) => [element.id, element]));
+
+    // Generic CSS families vary widely across OS/locale (e.g. Japanese serif/sans);
+    // English demo copy should bind to catalog fonts and keep safe width margins.
+    for (const element of textElements) {
+      expect(["serif", "sans-serif"]).not.toContain(element.fontFamily);
+    }
+
+    const heading = byId.get("heading");
+    const subtitle = byId.get("subtitle");
+    expect(heading).toBeDefined();
+    expect(subtitle).toBeDefined();
+    const headingLines = heading.text.split("\n");
+    for (const line of headingLines) {
+      // Conservative 0.58em average glyph width covers wide fallback fonts too.
+      expect(line.length * heading.fontSize * 0.58).toBeLessThan(heading.width);
+    }
+    const headingBottom = heading.y + headingLines.length * heading.fontSize * (heading.lineHeight ?? 1.25);
+    expect(headingBottom).toBeLessThan(subtitle.y - 20);
+
+    for (const section of [1, 2, 3]) {
+      const sectionHeading = byId.get(`section-${section}-heading`);
+      const sectionBody = byId.get(`section-${section}-body`);
+      expect(sectionHeading).toBeDefined();
+      expect(sectionBody).toBeDefined();
+      expect(sectionHeading.text.length * sectionHeading.fontSize * 0.6).toBeLessThan(sectionHeading.width);
+      const sectionHeadingBottom =
+        sectionHeading.y + sectionHeading.fontSize * (sectionHeading.lineHeight ?? 1.25);
+      expect(sectionHeadingBottom).toBeLessThan(sectionBody.y - 10);
     }
   });
 
@@ -152,6 +201,16 @@ describe("demo seed catalog", () => {
         ? new TextEncoder().encode(resource.svg)
         : decodeDemoAttachment(resource);
       expect(bytes.byteLength).toBeGreaterThan(0);
+    }
+  });
+
+  test("renders overview attachment cards as standalone blocks without list bullets", () => {
+    for (const memoId of ["memo_demo_overview", "memo_demo_overview_en"]) {
+      const memo = DEMO_SEED_MEMOS.find((candidate) => candidate.id === memoId);
+      const doc = markdownToDoc(memo?.markdown ?? "");
+      const bulletListsJson = JSON.stringify((doc.content ?? []).filter((node) => node.type === "bulletList"));
+      expect(bulletListsJson).not.toContain("edgeeverFileAttachment");
+      expect(bulletListsJson).not.toContain("edgeeverPdfAttachment");
     }
   });
 });

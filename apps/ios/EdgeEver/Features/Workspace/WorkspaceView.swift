@@ -52,11 +52,12 @@ struct MemoCreatePresentation {
 }
 
 struct WorkspaceView: View {
-    @Environment(AppEnvironment.self) private var env
-    @State private var store = WorkspaceStore()
-    @State private var path = NavigationPath()
-    @State private var showSettings = false
-    @State private var showNewNote = false
+    @Environment(AppEnvironment.self) var env
+    @Environment(\.scenePhase) var scenePhase
+    @State var store = WorkspaceStore()
+    @State var path = NavigationPath()
+    @State var showSettings = false
+    @State var showNewNote = false
     @State private var createPresentation = MemoCreatePresentation()
     @State private var showCreateChoice = false
     @State private var showTemplatePicker = false
@@ -68,10 +69,11 @@ struct WorkspaceView: View {
     @State private var selectionSharePayload: SelectionSharePayload?
     @State private var conflictItem: OutboxItem?
     /// Edit is presented from the workspace root — more reliable than cover on a pushed detail page.
-    @State private var editingMemo: EditingMemoRoute?
-    @State private var incomingClipURL: URL?
-    @State private var isImportingShare = false
-    @State private var shareImportAlert: ShareImportAlert?
+    @State var editingMemo: EditingMemoRoute?
+    @State var incomingClipURL: URL?
+    @State var isImportingShare = false
+    @State var isImportingWeChat = false
+    @State var shareImportAlert: ShareImportAlert?
 
     /// Android SafeAreaView edges=[top,left,right] — bottom chrome owns home indicator.
     private var showsBottomChrome: Bool {
@@ -118,6 +120,7 @@ struct WorkspaceView: View {
             }
             .ignoresSafeArea(.container, edges: .bottom)
             .navigationBarHidden(true)
+            .enableInteractivePopGesture()
             .navigationDestination(for: String.self) { memoId in
                 memoDetail(for: memoId)
             }
@@ -128,6 +131,7 @@ struct WorkspaceView: View {
             .fullScreenCover(isPresented: $showNewNote, onDismiss: {
                 showNewNote = createPresentation.didDismiss()
                 store.reload(env: env)
+                consumeIncomingContent()
             }) {
                 MemoEditView(
                     mode: .create(
@@ -155,7 +159,7 @@ struct WorkspaceView: View {
                 }
             }
             // Edit cover on workspace root; underlay is list (detail popped once cover is presented).
-            .fullScreenCover(item: $editingMemo) { route in
+            .fullScreenCover(item: $editingMemo, onDismiss: consumeIncomingContent) { route in
                 MemoEditView(
                     mode: .edit(memoId: route.id),
                     initialFocus: route.initialFocus,
@@ -239,11 +243,17 @@ struct WorkspaceView: View {
             }
             .onAppear {
                 store.reload(env: env)
-                consumeShare()
+                consumeIncomingContent()
                 detectConflicts()
             }
             .onReceive(NotificationCenter.default.publisher(for: .edgeEverShareReceived)) { _ in
-                consumeShare()
+                consumeIncomingContent()
+            }
+            .onChange(of: scenePhase) { _, phase in
+                if phase == .active { consumeIncomingContent() }
+            }
+            .onChange(of: showSettings) { _, open in
+                if !open { consumeIncomingContent() }
             }
             .onChange(of: env.session.session?.token) { _, _ in
                 store.reload(env: env)
@@ -252,6 +262,7 @@ struct WorkspaceView: View {
                 // Refresh list when a background/bootstrap sync finishes.
                 if wasSyncing && !isSyncing {
                     store.reload(env: env)
+                    consumeIncomingContent()
                 }
             }
             // Android invalidates the memo list on each bootstrap batch so the UI
@@ -271,17 +282,17 @@ struct WorkspaceView: View {
                 detectConflicts()
             }
             .overlay {
-                if isImportingShare {
+                if isImportingShare || isImportingWeChat {
                     ZStack {
                         Color.black.opacity(0.34).ignoresSafeArea()
                         VStack(spacing: 12) {
                             ProgressView()
                                 .controlSize(.large)
                                 .tint(AppTheme.accent)
-                            Text(env.preferences.t("正在剪藏文章", en: "Clipping article", ja: "記事を取り込んでいます", pl: "Przechwytywanie artykułu"))
+                            Text(shareProgressTitle)
                                 .font(.system(size: 17, weight: .bold))
                                 .foregroundStyle(AppTheme.title)
-                            Text(env.preferences.t("正在提取标题、正文和图片链接…", en: "Extracting the title, body, and image links…", ja: "タイトル、本文、画像リンクを抽出しています…", pl: "Wyodrębnianie tytułu, treści i linków do obrazów…"))
+                            Text(shareProgressDescription)
                                 .font(.system(size: 13))
                                 .foregroundStyle(AppTheme.secondary)
                                 .multilineTextAlignment(.center)
@@ -302,6 +313,11 @@ struct WorkspaceView: View {
                         }
                     }
                     .accessibilityIdentifier("shareImportOverlay")
+                }
+            }
+            .onChange(of: shareImportAlert?.id) { _, id in
+                if id == nil {
+                    consumeIncomingContent()
                 }
             }
             .alert(item: $shareImportAlert) { alert in
@@ -480,7 +496,7 @@ struct WorkspaceView: View {
                 .foregroundStyle(.white)
                 .padding(.horizontal, 8)
                 .padding(.vertical, 4)
-                .background(AppTheme.accent)
+                .background(AppTheme.accentAction)
                 .clipShape(Capsule())
 
                 Text(env.preferences.t("\(store.totalCount) 条结果", en: "\(store.totalCount) results", pl: "Wyniki: \(store.totalCount)"))
@@ -495,7 +511,7 @@ struct WorkspaceView: View {
                 .font(.system(size: 12, weight: .bold))
                 .foregroundStyle(AppTheme.accentText)
             } else {
-                Text(env.preferences.t("筛选：\(filterLabel) · \(store.totalCount) 条", en: "Filter: \(filterLabelEN) · \(store.totalCount)", pl: "Filtr: \(filterLabelPL) · \(store.totalCount)"))
+                Text(env.preferences.t("筛选：\(localizedFilterLabel) · \(store.totalCount) 条", en: "Filter: \(localizedFilterLabel) · \(store.totalCount)", pl: "Filtr: \(localizedFilterLabel) · \(store.totalCount)"))
                     .font(.system(size: 12, weight: .bold))
                     .foregroundStyle(AppTheme.secondary)
                     .frame(maxWidth: .infinity, alignment: .leading)
@@ -530,33 +546,13 @@ struct WorkspaceView: View {
         .clipShape(RoundedRectangle(cornerRadius: 6))
     }
 
-    private var filterLabel: String {
+    private var localizedFilterLabel: String {
         if let selectedTag = store.selectedTag { return "#\(selectedTag)" }
         switch store.filter {
-        case .pinned: return "置顶"
-        case .tagged: return "有标签"
-        case .untagged: return "无标签"
-        case .all: return "全部"
-        }
-    }
-
-    private var filterLabelEN: String {
-        if let selectedTag = store.selectedTag { return "#\(selectedTag)" }
-        switch store.filter {
-        case .pinned: return "Pinned"
-        case .tagged: return "Tagged"
-        case .untagged: return "Untagged"
-        case .all: return "All"
-        }
-    }
-
-    private var filterLabelPL: String {
-        if let selectedTag = store.selectedTag { return "#\(selectedTag)" }
-        switch store.filter {
-        case .pinned: return "Przypięte"
-        case .tagged: return "Z tagami"
-        case .untagged: return "Bez tagów"
-        case .all: return "Wszystkie"
+        case .pinned: return env.preferences.t("置顶", en: "Pinned", pl: "Przypięte")
+        case .tagged: return env.preferences.t("有标签", en: "Tagged", pl: "Z tagami")
+        case .untagged: return env.preferences.t("无标签", en: "Untagged", pl: "Bez tagów")
+        case .all: return env.preferences.t("全部", en: "All", pl: "Wszystkie")
         }
     }
 
@@ -624,7 +620,7 @@ struct WorkspaceView: View {
                         .frame(width: createSize, height: createSize)
                         .background(canCreate ? AppTheme.accentAction : AppTheme.disabledFill)
                         .clipShape(Circle())
-                        .overlay(Circle().stroke(Color.white, lineWidth: 3))
+                        .overlay(Circle().stroke(AppTheme.card, lineWidth: 3))
                         .shadow(
                             color: AppTheme.fabShadow.opacity(canCreate ? 0.28 : 0),
                             radius: 6,
@@ -679,7 +675,7 @@ struct WorkspaceView: View {
             VStack(spacing: 4) {
                 Image(systemName: systemImage)
                     .font(.system(size: 20, weight: active ? .semibold : .regular))
-                    .foregroundStyle(active ? AppTheme.accentAction : AppTheme.secondary)
+                    .foregroundStyle(active ? AppTheme.accent : AppTheme.secondary)
                 Text(label)
                     .font(AppTheme.bottomNavFont)
                     .foregroundStyle(active ? AppTheme.title : AppTheme.secondary)
@@ -688,7 +684,7 @@ struct WorkspaceView: View {
             .overlay(alignment: .top) {
                 if active {
                     Capsule()
-                        .fill(AppTheme.accentAction)
+                        .fill(AppTheme.accent)
                         .frame(width: 20, height: 3)
                 }
             }
@@ -803,7 +799,7 @@ struct WorkspaceView: View {
         .animation(Motion.search, value: env.bootstrapProgress != nil)
     }
 
-    private func openCreateNote(
+    func openCreateNote(
         seed: CreateMemoSeed? = nil,
         sharedImages: [ShareHandoffStore.SharedImage] = []
     ) {
@@ -818,336 +814,9 @@ struct WorkspaceView: View {
         showTemplatePicker = true
     }
 
-    private func consumeShare() {
-        let payloads = env.shareHandoff.consumePending()
-        guard !payloads.isEmpty else { return }
-        let sharedImages = env.shareHandoff.sharedImages(from: payloads)
-        if !sharedImages.isEmpty {
-            guard !store.notebooks.isEmpty else {
-                sharedImages.forEach(env.shareHandoff.removeImage)
-                shareImportAlert = ShareImportAlert(
-                    title: env.preferences.t("无法保存图片", en: "Unable to save images", pl: "Nie można zapisać obrazów"),
-                    message: env.preferences.t("请先在 EdgeEver 中创建一个笔记本。", en: "Create a notebook in EdgeEver first.", pl: "Najpierw utwórz notatnik w EdgeEver.")
-                )
-                return
-            }
-            openCreateNote(
-                seed: CreateMemoSeed(
-                    title: sharedImages.count == 1
-                        ? env.preferences.t("分享的图片", en: "Shared image", pl: "Udostępniony obraz")
-                        : env.preferences.t("分享的图片（\(sharedImages.count) 张）", en: "Shared images (\(sharedImages.count))", pl: "Udostępnione obrazy (\(sharedImages.count))"),
-                    contentMarkdown: "",
-                    tagsText: ""
-                ),
-                sharedImages: sharedImages
-            )
-            return
-        }
-        guard let sourceURL = WebClipper.sharedWebURL(from: payloads) else {
-            shareImportAlert = ShareImportAlert(
-                title: env.preferences.t("无法剪藏", en: "Unable to clip", pl: "Nie można przechwycić strony"),
-                message: env.preferences.t("分享内容里没有可识别的网页链接。", en: "The shared content does not contain a recognizable web link.", pl: "Udostępniona treść nie zawiera rozpoznawalnego linku do strony.")
-            )
-            return
-        }
-        guard !store.notebooks.isEmpty else {
-            shareImportAlert = ShareImportAlert(
-                title: env.preferences.t("无法保存剪藏", en: "Unable to save clip", pl: "Nie można zapisać wycinka"),
-                message: env.preferences.t("请先在 EdgeEver 中创建一个笔记本。", en: "Create a notebook in EdgeEver first.", pl: "Najpierw utwórz notatnik w EdgeEver.")
-            )
-            return
-        }
-
-        isImportingShare = true
-        if WebClipper.isWeChatArticle(sourceURL) {
-            incomingClipURL = sourceURL
-        } else {
-            Task {
-                let draft = await WebClipper.build(sourceURL, labels: webClipLabels)
-                finishClip(draft)
-            }
-        }
-    }
-
-    private func finishRenderedClip(_ page: RenderedWebPage, sourceURL: URL) {
-        finishClip(WebClipper.buildRendered(sourceURL, page: page, labels: webClipLabels))
-    }
-
-    private var webClipLabels: WebClipLabels {
-        WebClipLabels(
-            sourceLabel: env.preferences.t("来源", en: "Source", ja: "出典", pl: "Źródło"),
-            capturedAtLabel: env.preferences.t("剪藏时间", en: "Captured at", ja: "取り込み日時", pl: "Przechwycono"),
-            unavailableBody: env.preferences.t(
-                "正文暂时无法抓取，来源链接已保留，可稍后重试。",
-                en: "Could not extract the page text. The source link is kept so you can retry later.",
-                ja: "本文を取り込めませんでした。出典リンクは残してあるので、あとからやり直せます。",
-                pl: "Nie udało się wyodrębnić tekstu strony. Link źródłowy został zachowany, więc możesz spróbować ponownie później."
-            ),
-            fallbackTitle: env.preferences.t("网页剪藏", en: "Web clip", ja: "ウェブクリップ", pl: "Wycinek strony"),
-            imageAlt: env.preferences.t("图片", en: "Image", ja: "画像", pl: "Obraz"),
-            usesFullwidthColon: env.preferences.uiLanguage == .chinese
-        )
-    }
-
-    private func localizedCaptureFailure(_ message: String) -> String {
-        switch message {
-        case "微信文章加载超时。":
-            return env.preferences.t(
-                "微信文章加载超时。",
-                en: "The WeChat article took too long to load.",
-                ja: "WeChat 記事の読み込みがタイムアウトしました。",
-                pl: "Wczytywanie artykułu WeChat trwało zbyt długo."
-            )
-        case "页面加载完成，但没有找到可剪藏的正文。":
-            return env.preferences.t(
-                "页面加载完成，但没有找到可剪藏的正文。",
-                en: "The page finished loading, but there was no article text to clip.",
-                ja: "ページの読み込みは終わりましたが、取り込める本文がありません。",
-                pl: "Strona została wczytana, ale nie zawiera tekstu artykułu do przechwycenia."
-            )
-        case "没有找到可剪藏的正文。":
-            return env.preferences.t(
-                "没有找到可剪藏的正文。",
-                en: "No article text was found to clip.",
-                ja: "取り込める本文が見つかりません。",
-                pl: "Nie znaleziono tekstu artykułu do przechwycenia."
-            )
-        default:
-            return message
-        }
-    }
-
-    private func failRenderedClip(_ message: String, sourceURL: URL) {
-        incomingClipURL = nil
-        Task {
-            let draft = await WebClipper.build(sourceURL, labels: webClipLabels)
-            isImportingShare = false
-            shareImportAlert = ShareImportAlert(
-                title: env.preferences.t("正文剪藏失败", en: "Article extraction failed", ja: "本文を取り込めませんでした", pl: "Nie udało się wyodrębnić artykułu"),
-                message: localizedCaptureFailure(message) + " " + env.preferences.t(
-                    "已保留文章链接，你可以稍后重新分享重试。",
-                    en: "The article link was kept. Share it again later to retry.",
-                    ja: "記事リンクは残してあります。あとから再共有してやり直せます。",
-                    pl: "Link do artykułu został zachowany. Udostępnij go ponownie później, aby spróbować jeszcze raz."
-                ),
-                draft: draft
-            )
-        }
-    }
-
-    private func finishClip(_ draft: WebClipDraft) {
-        incomingClipURL = nil
-        isImportingShare = false
-        openCreateNote(seed: draft.createSeed)
-    }
-
     private func detectConflicts() {
         guard let scope = env.session.dataScope else { return }
         let items = (try? env.outbox.listItems(scope: scope)) ?? []
         conflictItem = items.first { $0.status == .conflict }
-    }
-}
-
-private struct ShareImportAlert: Identifiable {
-    let id = UUID()
-    let title: String
-    let message: String
-    var draft: WebClipDraft? = nil
-}
-
-// NotebookPickerSheet / ListActionsSheet live in their own files for Android parity.
-
-struct SelectionMoreSheet: View {
-    @Environment(AppEnvironment.self) private var env
-    @Environment(\.dismiss) private var dismiss
-    @Bindable var store: WorkspaceStore
-    let onShare: (MemoSummary) -> Void
-    let onShareImage: (MemoSummary) -> Void
-
-    private var shareableMemo: MemoSummary? {
-        guard store.selectedMemoIds.count == 1,
-              let memo = store.memos.first(where: { store.selectedMemoIds.contains($0.id) }),
-              !memo.isDeleted else { return nil }
-        return memo
-    }
-
-    var body: some View {
-        VStack(spacing: 0) {
-            Capsule()
-                .fill(AppTheme.sheetHandle)
-                .frame(width: 42, height: 4)
-                .padding(.top, 10)
-                .padding(.bottom, 12)
-
-            HStack(alignment: .top) {
-                VStack(alignment: .leading, spacing: 3) {
-                    Text(env.preferences.t("批量操作", en: "Batch actions", pl: "Działania zbiorcze"))
-                        .font(.system(size: 16, weight: .heavy))
-                        .foregroundStyle(AppTheme.title)
-                    Text(store.selectedMemoIds.isEmpty
-                        ? env.preferences.t("选择笔记", en: "Select notes", pl: "Wybierz notatki")
-                        : env.preferences.t("已选择 \(store.selectedMemoIds.count) 条", en: "\(store.selectedMemoIds.count) selected", pl: "Zaznaczone: \(store.selectedMemoIds.count)"))
-                        .font(.system(size: 12))
-                        .foregroundStyle(AppTheme.secondary)
-                }
-                Spacer()
-                Button { dismiss() } label: {
-                    Image(systemName: "xmark")
-                        .font(.system(size: 14, weight: .bold))
-                        .foregroundStyle(AppTheme.title)
-                        .frame(width: 34, height: 34)
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel(env.preferences.t("关闭", en: "Close", pl: "Zamknij"))
-            }
-            .padding(.horizontal, 16)
-            .padding(.bottom, 8)
-
-            selectionAction(
-                icon: "checkmark.square",
-                label: store.allVisibleMemosSelected
-                    ? env.preferences.t("全不选当前列表", en: "Deselect current list", pl: "Odznacz bieżącą listę")
-                    : env.preferences.t("全选当前列表", en: "Select current list", pl: "Zaznacz bieżącą listę"),
-                disabled: store.memos.isEmpty
-            ) {
-                store.toggleVisibleSelection()
-                dismiss()
-            }
-
-            selectionAction(
-                icon: "sparkles",
-                label: store.nextSelectionPinValue
-                    ? env.preferences.t("置顶", en: "Pin", pl: "Przypnij")
-                    : env.preferences.t("取消置顶", en: "Unpin", pl: "Odepnij"),
-                disabled: store.selectedMemoIds.isEmpty
-            ) {
-                let target = store.nextSelectionPinValue
-                dismiss()
-                Task { await store.pinSelection(env: env, isPinned: target) }
-            }
-
-            selectionAction(
-                icon: "square.and.arrow.up",
-                label: env.preferences.t("分享笔记", en: "Share note", pl: "Udostępnij notatkę"),
-                disabled: shareableMemo == nil
-            ) {
-                guard let memo = shareableMemo else { return }
-                dismiss()
-                onShare(memo)
-            }
-
-            selectionAction(
-                icon: "photo",
-                label: env.preferences.t("分享为图片", en: "Share as image", pl: "Udostępnij jako obraz"),
-                disabled: shareableMemo == nil
-            ) {
-                guard let memo = shareableMemo else { return }
-                onShareImage(memo)
-                dismiss()
-            }
-
-            selectionAction(
-                icon: "xmark",
-                label: env.preferences.t("取消选择", en: "Clear selection", pl: "Wyczyść zaznaczenie"),
-                disabled: false
-            ) {
-                store.clearSelection()
-                dismiss()
-            }
-
-            Spacer(minLength: 0)
-        }
-        .background(AppTheme.card)
-    }
-
-    private func selectionAction(
-        icon: String,
-        label: String,
-        disabled: Bool,
-        action: @escaping () -> Void
-    ) -> some View {
-        Button(action: action) {
-            HStack(spacing: 12) {
-                Image(systemName: icon)
-                    .font(.system(size: 17, weight: .semibold))
-                    .frame(width: 24)
-                Text(label)
-                    .font(.system(size: 15, weight: .semibold))
-                Spacer()
-            }
-            .foregroundStyle(disabled ? AppTheme.muted : AppTheme.title)
-            .padding(.horizontal, 18)
-            .frame(minHeight: 48)
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .disabled(disabled)
-    }
-}
-
-struct MoveNotebookSheet: View {
-    @Environment(AppEnvironment.self) private var env
-    let notebooks: [Notebook]
-    var onPick: (String) -> Void
-    @Environment(\.dismiss) private var dismiss
-    @State private var query = ""
-
-    var body: some View {
-        VStack(spacing: 0) {
-            Capsule()
-                .fill(AppTheme.sheetHandle)
-                .frame(width: 42, height: 4)
-                .padding(.top, 10)
-                .padding(.bottom, 8)
-
-            HStack {
-                Text(env.preferences.t("移动到", en: "Move to", pl: "Przenieś do"))
-                    .font(.system(size: 15, weight: .heavy))
-                    .foregroundStyle(AppTheme.title)
-                Spacer()
-                Button(env.preferences.t("取消", en: "Cancel", pl: "Anuluj")) { dismiss() }
-                    .font(.system(size: 14, weight: .semibold))
-                    .foregroundStyle(AppTheme.slate)
-            }
-            .padding(.horizontal, 16)
-            .padding(.bottom, 8)
-
-            HStack(spacing: 8) {
-                Image(systemName: "magnifyingglass")
-                    .foregroundStyle(AppTheme.secondary)
-                TextField(env.preferences.t("搜索笔记本", en: "Search notebooks", pl: "Szukaj notatników"), text: $query)
-                    .font(.system(size: 14))
-            }
-            .padding(.horizontal, 12)
-            .frame(height: 36)
-            .background(AppTheme.searchFill)
-            .clipShape(RoundedRectangle(cornerRadius: 6))
-            .padding(.horizontal, 12)
-            .padding(.bottom, 8)
-
-            ScrollView {
-                let items = NotebookHierarchy.treeItems(from: notebooks)
-                let visible = NotebookHierarchy.searchVisibleIds(notebooks: notebooks, searchText: query)
-                VStack(spacing: 0) {
-                    ForEach(items.filter { visible.contains($0.id) }) { item in
-                        Button {
-                            onPick(item.id)
-                        } label: {
-                            Text(item.name)
-                                .font(.system(size: 15, weight: .semibold))
-                                .foregroundStyle(AppTheme.title)
-                                .frame(maxWidth: .infinity, alignment: .leading)
-                                .padding(.leading, CGFloat(min(item.depth * 18, 54)))
-                                .padding(.horizontal, 12)
-                                .frame(minHeight: 48)
-                        }
-                        .buttonStyle(.plain)
-                    }
-                }
-            }
-        }
-        .background(AppTheme.card)
-        .presentationDetents([.medium, .large])
-        .presentationDragIndicator(.hidden)
     }
 }

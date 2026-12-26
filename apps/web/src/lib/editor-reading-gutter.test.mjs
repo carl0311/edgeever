@@ -3,6 +3,7 @@ import {
   EDITOR_ARTICLE_ROW_GAP_PX,
   EDITOR_DESKTOP_READING_GUTTER_PX,
   EDITOR_PANE_TIGHT_PX,
+  resolveDesktopFocusWidthLayout,
   shouldCompactEditorReadingGutter,
 } from "./editor-reading-gutter.ts";
 
@@ -12,28 +13,25 @@ const comfortableWithOutline =
   standardReading + outlineBesideArticle + EDITOR_DESKTOP_READING_GUTTER_PX * 2;
 
 describe("editor reading gutter", () => {
-  test("keeps the 6rem gutters when the assistant is closed", () => {
+  test("returns narrow-window space to the article even with the assistant closed", () => {
     expect(shouldCompactEditorReadingGutter({
-      aiAssistantOpen: false,
       desktopColumn: true,
       columnWidth: 920,
       articleMaxWidth: standardReading,
       reservedBesideArticle: outlineBesideArticle,
-    })).toBe(false);
+    })).toBe(true);
   });
 
-  test("compacts once an open assistant leaves no room for the article, outline, and 6rem gutters", () => {
+  test("compacts when the column cannot fit the article, outline, and 6rem gutters", () => {
     expect(comfortableWithOutline).toBe(1404);
     expect(EDITOR_PANE_TIGHT_PX).toBe(720);
     expect(shouldCompactEditorReadingGutter({
-      aiAssistantOpen: true,
       desktopColumn: true,
       columnWidth: 920,
       articleMaxWidth: standardReading,
       reservedBesideArticle: outlineBesideArticle,
     })).toBe(true);
     expect(shouldCompactEditorReadingGutter({
-      aiAssistantOpen: true,
       desktopColumn: true,
       columnWidth: comfortableWithOutline,
       articleMaxWidth: standardReading,
@@ -43,14 +41,12 @@ describe("editor reading gutter", () => {
 
   test("keeps the wide reading measure when that column still fits", () => {
     expect(shouldCompactEditorReadingGutter({
-      aiAssistantOpen: true,
       desktopColumn: true,
       columnWidth: 1600,
       articleMaxWidth: 1040,
       reservedBesideArticle: outlineBesideArticle,
     })).toBe(false);
     expect(shouldCompactEditorReadingGutter({
-      aiAssistantOpen: true,
       desktopColumn: true,
       columnWidth: 1563,
       articleMaxWidth: 1040,
@@ -60,14 +56,12 @@ describe("editor reading gutter", () => {
 
   test("leaves the narrower breakpoints and an unmeasured column alone", () => {
     expect(shouldCompactEditorReadingGutter({
-      aiAssistantOpen: true,
       desktopColumn: false,
       columnWidth: 800,
       articleMaxWidth: standardReading,
       reservedBesideArticle: outlineBesideArticle,
     })).toBe(false);
     expect(shouldCompactEditorReadingGutter({
-      aiAssistantOpen: true,
       desktopColumn: true,
       columnWidth: 0,
       articleMaxWidth: standardReading,
@@ -77,7 +71,6 @@ describe("editor reading gutter", () => {
 
   test("uses the 1400px focus row when deciding", () => {
     expect(shouldCompactEditorReadingGutter({
-      aiAssistantOpen: true,
       desktopColumn: true,
       columnWidth: 1800,
       articleMaxWidth: 960,
@@ -85,12 +78,32 @@ describe("editor reading gutter", () => {
       focusRow: true,
     })).toBe(true);
     expect(shouldCompactEditorReadingGutter({
-      aiAssistantOpen: true,
       desktopColumn: true,
       columnWidth: 1800,
       articleMaxWidth: 960,
       reservedBesideArticle: 0,
       focusRow: true,
     })).toBe(false);
+  });
+
+  test("resolves focus mode page width presets cleanly", () => {
+    expect(resolveDesktopFocusWidthLayout("standard")).toEqual({
+      contentMaxWidth: null,
+      articleMaxWidthPx: 880,
+      constrainRow: true,
+      forceCompactGutter: false,
+    });
+    expect(resolveDesktopFocusWidthLayout("wide")).toEqual({
+      contentMaxWidth: "1200px",
+      articleMaxWidthPx: 1200,
+      constrainRow: false,
+      forceCompactGutter: false,
+    });
+    expect(resolveDesktopFocusWidthLayout("full")).toEqual({
+      contentMaxWidth: "none",
+      articleMaxWidthPx: 1200,
+      constrainRow: false,
+      forceCompactGutter: true,
+    });
   });
 });

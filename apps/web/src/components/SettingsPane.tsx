@@ -1,12 +1,16 @@
+import type { SidebarSettingsProps } from "@/components/settings/SidebarSettingsItem";
 import {
   AudioLines,
+  BookOpenText,
+  PenLine,
   ChevronLeft,
   ChevronRight,
-  Database,
+  DatabaseBackup,
   Info,
   Keyboard,
   KeyRound,
   LayoutTemplate,
+  Plug,
   Share2,
   Shield,
   SlidersHorizontal,
@@ -15,7 +19,8 @@ import {
   Users,
   Wrench,
 } from "lucide-react";
-import type { ReactNode } from "react";
+import { lazy, Suspense, useState, useSyncExternalStore, type ReactNode } from "react";
+import { isDesktopViewport } from "@/lib/workspace-shell";
 import { useTranslation } from "react-i18next";
 import { useSearchParams } from "react-router";
 import * as m from "motion/react-m";
@@ -25,33 +30,52 @@ import type { ShortcutSettings } from "@/lib/app-helpers";
 import type { NoteProsePatch, ResolvedNoteProse } from "@edgeever/shared";
 import { BETA_BADGE_CLASSNAME, WORKSPACE_PAGE_TITLE_CLASSNAME } from "@/lib/workspace-ui";
 import { cn } from "@/lib/utils";
-import { AccountInfoCard } from "./settings/AccountInfoCard";
-import { DataExportCard } from "./settings/DataExportCard";
-import { DesktopLocalDataCard } from "./settings/DesktopLocalDataCard";
-import { LoginDevicesCard } from "./settings/LoginDevicesCard";
-import { ShareManagementCard } from "./settings/ShareManagementCard";
-import { EvernoteImportGuideCard } from "./settings/EvernoteImportGuideCard";
+import type { NoteImportController } from "@/lib/note-import/controller";
+import { AuthorXSettingsLink } from "./settings/AuthorXSettingsLink";
 import { FeedbackLink } from "./settings/FeedbackLink";
-import { SystemInfoPanel } from "./settings/SystemInfoPanel";
-import { McpConfigCard } from "./settings/McpConfigCard";
+import { GitHubStarSettingsLink } from "./settings/GitHubStarSettingsLink";
+import type { StartupNotebookSettingsProps } from "./settings/StartupNotebookSettingsItem";
 import { PreferenceCard } from "./settings/PreferenceCard";
-import { ShortcutSettingsItem } from "./settings/ShortcutSettingsItem";
-import { PasswordCard } from "./settings/PasswordCard";
-import { UserManagementCard } from "./settings/UserManagementCard";
-import { ObjectStorageCard } from "./settings/ObjectStorageCard";
-import { AiModelCard } from "./settings/AiModelCard";
-import { SpeechTranscriptionCard } from "./settings/SpeechTranscriptionCard";
-import { DesktopAcpAgentCard } from "./settings/DesktopAcpAgentCard";
+import { SponsorSettingsLink } from "./settings/SponsorSettingsLink";
 import { ThemeToggle } from "./ThemeToggle";
-import type { AuthUser } from "@edgeever/shared";
+import type { AuthUser, CloudInstanceInfo } from "@edgeever/shared";
 import { contentEnterMotion } from "@/lib/motion";
 import { useDeployedUpdateNotice } from "@/hooks/useDeployedUpdateNotice";
 import { ExecutionCenterButton } from "@/components/execution/ExecutionCenterButton";
 
+// Keep optional settings dependencies off the personal-center entry path.
+const AccountInfoCard = lazy(() => import("./settings/AccountInfoCard").then((module) => ({ default: module.AccountInfoCard })));
+const DesktopScheduledBackupCard = lazy(() => import("./settings/DesktopScheduledBackupCard").then((module) => ({ default: module.DesktopScheduledBackupCard })));
+const DataExportCard = lazy(() => import("./settings/DataExportCard").then((module) => ({ default: module.DataExportCard })));
+const DesktopLocalDataCard = lazy(() => import("./settings/DesktopLocalDataCard").then((module) => ({ default: module.DesktopLocalDataCard })));
+const LoginDevicesCard = lazy(() => import("./settings/LoginDevicesCard").then((module) => ({ default: module.LoginDevicesCard })));
+const ShareManagementCard = lazy(() => import("./settings/ShareManagementCard").then((module) => ({ default: module.ShareManagementCard })));
+const ThirdPartyImportCard = lazy(() => import("./settings/ThirdPartyImportCard").then((module) => ({ default: module.ThirdPartyImportCard })));
+const SystemInfoPanel = lazy(() => import("./settings/SystemInfoPanel").then((module) => ({ default: module.SystemInfoPanel })));
+const McpConfigCard = lazy(() => import("./settings/McpConfigCard").then((module) => ({ default: module.McpConfigCard })));
+const ConnectorsCard = lazy(() => import("./settings/ConnectorsCard").then((module) => ({ default: module.ConnectorsCard })));
+const AiSpaceShortcutSettingsItem = lazy(() => import("./settings/AiSpaceShortcutSettingsItem").then((module) => ({ default: module.AiSpaceShortcutSettingsItem })));
+const ShortcutSettingsItem = lazy(() => import("./settings/ShortcutSettingsItem").then((module) => ({ default: module.ShortcutSettingsItem })));
+const PasswordCard = lazy(() => import("./settings/PasswordCard").then((module) => ({ default: module.PasswordCard })));
+const TwoFactorCard = lazy(() => import("./settings/TwoFactorCard").then((module) => ({ default: module.TwoFactorCard })));
+const UserManagementCard = lazy(() => import("./settings/UserManagementCard").then((module) => ({ default: module.UserManagementCard })));
+const ObjectStorageCard = lazy(() => import("./settings/ObjectStorageCard").then((module) => ({ default: module.ObjectStorageCard })));
+const AiModelCard = lazy(() => import("./settings/AiModelCard").then((module) => ({ default: module.AiModelCard })));
+const SpeechTranscriptionCard = lazy(() => import("./settings/SpeechTranscriptionCard").then((module) => ({ default: module.SpeechTranscriptionCard })));
+const DesktopAcpAgentCard = lazy(() => import("./settings/DesktopAcpAgentCard").then((module) => ({ default: module.DesktopAcpAgentCard })));
+
+const subscribeViewport = (callback: () => void) => {
+  const media = window.matchMedia("(min-width: 1024px)");
+  media.addEventListener("change", callback);
+  return () => media.removeEventListener("change", callback);
+};
+
 interface SettingsPaneProps {
+  startupNotebook: StartupNotebookSettingsProps;
   onClose: () => void;
   onOpenTemplates: () => void;
   onOpenAiPrompts: () => void;
+  sidebarSettings: SidebarSettingsProps;
   imageCompressionEnabled: boolean;
   onImageCompressionChange: (enabled: boolean) => void;
   shortcutSettings: ShortcutSettings;
@@ -62,11 +86,16 @@ interface SettingsPaneProps {
   isLoggingOut: boolean;
   authRequired: boolean;
   demoMode: boolean;
+  allowExternalObjectStorage?: boolean;
+  cloud?: CloudInstanceInfo | null;
   isOwner: boolean;
   user: AuthUser | null;
   refreshWorkspaceAfterImport: () => Promise<void>;
+  noteImport: NoteImportController;
+  defaultImportNotebookId: string | null;
   onOpenExecutionCenter: () => void;
   onOpenMemo: (memoId: string, notebookId: string) => void;
+  onOpenNotebook?: (notebookId: string) => void;
 }
 
 // Slate and brand color variables already switch values with the root theme.
@@ -76,7 +105,12 @@ const SettingsGroup = ({ children }: { children: ReactNode }) => (
   </div>
 );
 
-type TabKey = "general" | "shortcuts" | "users" | "data" | "ai" | "mcp" | "speech" | "sharing" | "advanced" | "account" | "system";
+const SettingsLoadingFallback = () => {
+  const { t } = useTranslation();
+  return <div role="status" className="p-6 text-sm text-slate-500">{t("workspace.loading.settings")}</div>;
+};
+
+type TabKey = "general" | "reading" | "editing" | "shortcuts" | "users" | "data" | "ai" | "mcp" | "connectors" | "speech" | "sharing" | "advanced" | "account" | "system";
 
 interface TabItem {
   key: TabKey;
@@ -86,9 +120,11 @@ interface TabItem {
 }
 
 export const SettingsPane = ({
+  startupNotebook,
   onClose,
   onOpenTemplates,
   onOpenAiPrompts,
+  sidebarSettings,
   imageCompressionEnabled,
   onImageCompressionChange,
   shortcutSettings,
@@ -99,11 +135,16 @@ export const SettingsPane = ({
   isLoggingOut,
   authRequired,
   demoMode,
+  allowExternalObjectStorage = true,
+  cloud = null,
   isOwner,
   user,
   refreshWorkspaceAfterImport,
+  noteImport,
+  defaultImportNotebookId,
   onOpenExecutionCenter,
   onOpenMemo,
+  onOpenNotebook,
 }: SettingsPaneProps) => {
   const { t } = useTranslation();
   const [searchParams, setSearchParams] = useSearchParams();
@@ -111,12 +152,24 @@ export const SettingsPane = ({
   const selectTab = (tab: TabKey | null) => setSearchParams(tab ? { tab } : {}, { replace: true });
   const { unseen: deployedUpdateUnseen } = useDeployedUpdateNotice();
   const canClearLocalData = Boolean(window.edgeeverDesktop?.canClearLocalData);
+  const canManageUsers = isOwner && !cloud;
+  const [devShowWebExport, setDevShowWebExport] = useState(false);
 
   const tabItems: TabItem[] = [
     {
       key: "general",
       label: t("settings.tabs.general"),
       icon: SlidersHorizontal,
+    },
+    {
+      key: "reading",
+      label: t("settings.tabs.reading"),
+      icon: BookOpenText,
+    },
+    {
+      key: "editing",
+      label: t("settings.tabs.editing"),
+      icon: PenLine,
     },
     {
       key: "shortcuts",
@@ -134,6 +187,12 @@ export const SettingsPane = ({
       icon: KeyRound,
     },
     {
+      key: "connectors",
+      label: t("connectors.tabLabel"),
+      icon: Plug,
+      badge: "Beta",
+    },
+    {
       key: "speech",
       label: t("settings.tabs.speech"),
       icon: AudioLines,
@@ -141,14 +200,14 @@ export const SettingsPane = ({
     {
       key: "data",
       label: t("settings.tabs.data"),
-      icon: Database,
+      icon: DatabaseBackup,
     },
     {
       key: "sharing",
       label: t("sharing.managementTitle"),
       icon: Share2,
     },
-    ...(isOwner
+    ...(canManageUsers
       ? [
           {
             key: "users" as const,
@@ -182,7 +241,7 @@ export const SettingsPane = ({
   const activeTab = selectedTab ?? "general";
   const activeMobileTab = selectedTab;
 
-  const mobileTabItems = tabItems.filter((item) => item.key !== "shortcuts");
+  const mobileTabItems = tabItems.filter((item) => item.key !== "shortcuts" || import.meta.env.DEV);
 
   const handleBack = () => {
     if (window.matchMedia("(max-width: 1023px)").matches && activeMobileTab !== null) {
@@ -208,31 +267,48 @@ export const SettingsPane = ({
     return User;
   })();
 
-  const renderTabContent = (key: TabKey) => {
+  const desktopViewport = useSyncExternalStore(subscribeViewport, isDesktopViewport);
+  const renderTabContent = (key: TabKey, desktopLayout: boolean) => {
+    // Mount only the visible layout so hidden tabs do not load code or run queries.
+    if (desktopLayout !== desktopViewport) return null;
     switch (key) {
       case "general":
+      case "reading":
+      case "editing":
         return (
           <div className="grid gap-6">
             <PreferenceCard
+              sidebarSettings={sidebarSettings}
+              section={key}
+              startupNotebook={startupNotebook}
+              demoMode={demoMode}
               imageCompressionEnabled={imageCompressionEnabled}
               onImageCompressionChange={onImageCompressionChange}
               noteProse={noteProse}
               onNoteProseChange={onNoteProseChange}
             />
-            <div className="hidden overflow-hidden rounded-xl border border-slate-200 bg-card lg:block">
-              <FeedbackLink />
-            </div>
+            {key === "general" ? (
+              <div className="hidden divide-y divide-slate-100 overflow-hidden rounded-xl border border-slate-200 bg-card lg:block">
+                <GitHubStarSettingsLink />
+                <FeedbackLink />
+                <AuthorXSettingsLink />
+                <SponsorSettingsLink />
+              </div>
+            ) : null}
           </div>
         );
       case "shortcuts":
         return (
-          <ShortcutSettingsItem
-            shortcutSettings={shortcutSettings}
-            onShortcutSettingsChange={onShortcutSettingsChange}
-          />
+          <div className="grid gap-6">
+            <AiSpaceShortcutSettingsItem />
+            <ShortcutSettingsItem
+              shortcutSettings={shortcutSettings}
+              onShortcutSettingsChange={onShortcutSettingsChange}
+            />
+          </div>
         );
       case "users":
-        return isOwner ? (
+        return canManageUsers ? (
           <SettingsGroup>
             <UserManagementCard demoMode={demoMode} />
           </SettingsGroup>
@@ -240,8 +316,24 @@ export const SettingsPane = ({
       case "data":
         return (
           <SettingsGroup>
-            <DataExportCard refreshWorkspaceAfterImport={refreshWorkspaceAfterImport} />
-            <EvernoteImportGuideCard />
+            {import.meta.env.DEV && (
+              <div className="flex items-center justify-between rounded-md border border-amber-500/30 bg-amber-500/10 px-3 py-1.5 text-xs text-amber-700 dark:text-amber-300">
+                <span>Dev 预览模式：{devShowWebExport ? "当前为 Web 端原生导出卡片" : "当前为桌面端备份与恢复预览"}</span>
+                <button
+                  type="button"
+                  className="font-medium underline hover:text-amber-900 dark:hover:text-amber-100"
+                  onClick={() => setDevShowWebExport((prev) => !prev)}
+                >
+                  {devShowWebExport ? "切换到桌面端预览" : "切换到 Web 原生导出"}
+                </button>
+              </div>
+            )}
+            {window.edgeeverDesktop?.backup || (import.meta.env.DEV && !devShowWebExport) ? (
+              <DesktopScheduledBackupCard />
+            ) : (
+              <DataExportCard refreshWorkspaceAfterImport={refreshWorkspaceAfterImport} />
+            )}
+            <ThirdPartyImportCard controller={noteImport} defaultNotebookId={defaultImportNotebookId} />
           </SettingsGroup>
         );
       case "sharing":
@@ -265,24 +357,39 @@ export const SettingsPane = ({
             <McpConfigCard />
           </SettingsGroup>
         );
+      case "connectors":
+        return (
+          <SettingsGroup>
+            <ConnectorsCard
+              demoMode={demoMode}
+              defaultNotebookId={defaultImportNotebookId}
+              onImported={refreshWorkspaceAfterImport}
+              onOpenMemo={onOpenMemo}
+              onOpenNotebook={onOpenNotebook}
+            />
+          </SettingsGroup>
+        );
       case "advanced":
         return (
           <SettingsGroup>
-            {isOwner ? <ObjectStorageCard demoMode={demoMode} /> : null}
+            {isOwner ? (
+              <ObjectStorageCard
+                demoMode={demoMode}
+                allowExternalObjectStorage={allowExternalObjectStorage}
+                cloud={cloud}
+              />
+            ) : null}
             {canClearLocalData ? <DesktopLocalDataCard /> : null}
           </SettingsGroup>
         );
       case "account":
         return (
           <SettingsGroup>
-            <AccountInfoCard user={user} />
+            <AccountInfoCard user={user} cloud={cloud} isLoggingOut={isLoggingOut} onLogout={onLogout} />
             <PasswordCard authRequired={authRequired} demoMode={demoMode} />
+            {demoMode ? null : <TwoFactorCard authRequired={authRequired} />}
             {demoMode ? null : (
-              <LoginDevicesCard
-                authRequired={authRequired}
-                isLoggingOut={isLoggingOut}
-                onLogout={onLogout}
-              />
+              <LoginDevicesCard authRequired={authRequired} />
             )}
           </SettingsGroup>
         );
@@ -348,10 +455,10 @@ export const SettingsPane = ({
                   {item.badge ? (
                     <span
                       className={cn(
-                        "rounded-full px-1.5 py-0.5 text-xs font-semibold leading-none",
+                        "rounded-full px-1.5 py-0.5 text-[10px] font-normal leading-none tracking-wide",
                         isSelected
-                          ? "bg-slate-200 text-slate-950"
-                          : "bg-slate-200/80 text-slate-600"
+                          ? "bg-slate-200/70 text-slate-500"
+                          : "bg-slate-200/50 text-slate-400"
                       )}
                     >
                       {item.badge}
@@ -363,15 +470,17 @@ export const SettingsPane = ({
           </aside>
 
           {/* 右侧设置内容区 */}
-          <main className="flex-1 min-w-0 overflow-y-auto pr-2">
+          <main className="flex-1 min-w-0 overflow-y-auto [scrollbar-gutter:stable] pr-2">
             <m.div key={activeTab} className="grid gap-4" {...contentEnterMotion}>
-              {renderTabContent(activeTab)}
+              <Suspense fallback={<SettingsLoadingFallback />}>
+                {renderTabContent(activeTab, true)}
+              </Suspense>
             </m.div>
           </main>
         </div>
 
         {/* 移动端布局 */}
-        <div className="flex lg:hidden flex-1 flex-col min-h-0 min-w-0 overflow-y-auto px-4 py-4">
+        <div className="flex lg:hidden flex-1 flex-col min-h-0 min-w-0 overflow-y-auto [scrollbar-gutter:stable] px-4 py-4">
           {activeMobileTab === null ? (
             /* 分类主菜单 */
             <div className="grid gap-2">
@@ -428,14 +537,19 @@ export const SettingsPane = ({
                   );
                 })}
               </div>
-              <div className="overflow-hidden rounded-2xl border border-slate-200 bg-card">
+              <div className="divide-y divide-slate-100 overflow-hidden rounded-2xl border border-slate-200 bg-card">
+                <GitHubStarSettingsLink />
                 <FeedbackLink />
+                <AuthorXSettingsLink />
+                <SponsorSettingsLink />
               </div>
             </div>
           ) : (
             /* 详情页面 */
             <m.div key={activeMobileTab} className="grid gap-4" {...contentEnterMotion}>
-              {renderTabContent(activeMobileTab)}
+              <Suspense fallback={<SettingsLoadingFallback />}>
+                {renderTabContent(activeMobileTab, false)}
+              </Suspense>
             </m.div>
           )}
         </div>

@@ -3,19 +3,28 @@ import Foundation
 actor APIClient {
     private(set) var baseURL: URL
     private(set) var token: String?
-    private var onUnauthorized: (@Sendable () -> Void)?
+    var onUnauthorized: (@Sendable () -> Void)?
+    private var onMfaRebindRequired: (@Sendable () -> Void)?
 
-    private let session: URLSession
+    let session: URLSession
+    /// The models.dev fallback for model limits (#652); `nil` turns it off.
+    let modelCatalog: ModelsDevCatalog?
+    /// The longest a generation waits for model limit detection before going on without it (#652).
+    let capabilityDetectionTimeout: TimeInterval
 
     init(
         baseURL: URL,
         token: String? = nil,
         session: URLSession = .shared,
+        modelCatalog: ModelsDevCatalog? = .shared,
+        capabilityDetectionTimeout: TimeInterval = AiModelCapabilityDetector.defaultTimeout,
         onUnauthorized: (@Sendable () -> Void)? = nil
     ) {
         self.baseURL = baseURL.edgeEverNormalizedBase
         self.token = token
         self.session = session
+        self.modelCatalog = modelCatalog
+        self.capabilityDetectionTimeout = capabilityDetectionTimeout
         self.onUnauthorized = onUnauthorized
     }
 
@@ -31,6 +40,12 @@ actor APIClient {
         onUnauthorized = handler
     }
 
+    /// Called when a business API answers 403 `mfa_rebind_required` (restricted
+    /// recovery-code session). The UI must switch to the forced rebind screen.
+    func setOnMfaRebindRequired(_ handler: (@Sendable () -> Void)?) {
+        onMfaRebindRequired = handler
+    }
+
     // MARK: - Instance diagnostics
 
     func getInstanceHealth() async throws -> InstanceHealth {
@@ -43,8 +58,56 @@ actor APIClient {
 
     // MARK: - Auth
 
+    /// Password step. When TOTP is enabled the server answers 401 `mfa_required`;
+    /// that surfaces as `APIError.mfaChallenge` and is never treated as session loss.
     func login(_ input: LoginInput) async throws -> AuthSession {
-        try await request(path: "/api/v1/auth/login", method: "POST", body: input)
+        try await request(path: "/api/v1/auth/login", method: "POST", body: input, notifyUnauthorized: false)
+    }
+
+    /// Second login step (TOTP code or recovery code). 401s here are inline errors.
+    func completeMfaLogin(_ input: LoginMfaInput) async throws -> AuthSession {
+        try await request(path: "/api/v1/auth/login/mfa", method: "POST", body: input, notifyUnauthorized: false)
+    }
+
+    // MARK: - TOTP
+
+    func getTotpStatus() async throws -> TotpStatus {
+        try await request(path: "/api/v1/auth/totp")
+    }
+
+    /// Body: `{password}` (enable), `{password, code|recoveryCode}` (voluntary rebind)
+    /// or `{}` (restricted session).
+    func startTotpSetup(_ input: TotpReauthInput) async throws -> TotpSetupResponse {
+        try await request(path: "/api/v1/auth/totp/setup", method: "POST", body: input)
+    }
+
+    /// Step 2: the code for the setup this client was shown. A setup replaced by a
+    /// newer one (another tab or device of the same session) answers 409 `totp_setup_expired`.
+    func verifyTotpSetup(setupId: String, code: String) async throws -> TotpRecoveryCodesResponse {
+        struct Body: Encodable { var setupId: String; var code: String }
+        return try await request(path: "/api/v1/auth/totp/setup/verify", method: "POST", body: Body(setupId: setupId, code: code))
+    }
+
+    /// Last step: activates exactly the batch of recovery codes the user saved.
+    func confirmTotpSetup(batchId: String) async throws -> TotpConfirmResponse {
+        try await request(path: "/api/v1/auth/totp/setup/confirm", method: "POST", body: TotpBatchBody(batchId: batchId))
+    }
+
+    func regenerateRecoveryCodes(_ input: TotpReauthInput) async throws -> TotpRecoveryCodesResponse {
+        try await request(path: "/api/v1/auth/totp/recovery-codes", method: "POST", body: input)
+    }
+
+    /// Activates exactly the batch from `regenerateRecoveryCodes`; a replaced batch answers 409.
+    func confirmRecoveryCodes(batchId: String) async throws {
+        let _: OkResponse = try await request(
+            path: "/api/v1/auth/totp/recovery-codes/confirm",
+            method: "POST",
+            body: TotpBatchBody(batchId: batchId)
+        )
+    }
+
+    func disableTotp(_ input: TotpReauthInput) async throws {
+        let _: OkResponse = try await request(path: "/api/v1/auth/totp/disable", method: "POST", body: input)
     }
 
     func logout() async throws {
@@ -85,7 +148,10 @@ actor APIClient {
 
     func getMobileSyncBootstrapPage(afterId: String?, limit: Int = 200) async throws -> MobileSyncBootstrapPage {
         var items: [URLQueryItem] = [.init(name: "limit", value: String(limit))]
-        if let afterId { items.append(.init(name: "afterId", value: afterId)) }
+        if let afterId, !afterId.isEmpty {
+            items.append(.init(name: "afterId", value: afterId))
+            items.append(.init(name: "includeMetadata", value: "0"))
+        }
         return try await request(path: "/api/v1/sync/bootstrap", query: items)
     }
 
@@ -120,6 +186,7 @@ actor APIClient {
         notebookId: String,
         title: String?,
         contentMarkdown: String?,
+        contentJson: JSONValue? = nil,
         tags: [String]?,
         createdAt: String? = nil,
         updatedAt: String? = nil
@@ -128,6 +195,7 @@ actor APIClient {
             var notebookId: String
             var title: String?
             var contentMarkdown: String?
+            var contentJson: JSONValue?
             var tags: [String]?
             var createdAt: String?
             var updatedAt: String?
@@ -139,6 +207,7 @@ actor APIClient {
                 notebookId: notebookId,
                 title: title,
                 contentMarkdown: contentMarkdown,
+                contentJson: contentJson,
                 tags: tags,
                 createdAt: createdAt,
                 updatedAt: updatedAt
@@ -188,6 +257,23 @@ actor APIClient {
         return response.memo
     }
 
+    func applyTableOperations(
+        memoId: String,
+        expectedRevision: Int,
+        operations: [JSONValue]
+    ) async throws -> MemoDetail {
+        struct Body: Encodable {
+            var expectedRevision: Int
+            var operations: [JSONValue]
+        }
+        let response: MemoResponse = try await request(
+            path: "/api/v1/memos/\(memoId)/table/operations",
+            method: "POST",
+            body: Body(expectedRevision: expectedRevision, operations: operations)
+        )
+        return response.memo
+    }
+
     func getMemo(id: String, includeDeleted: Bool = false) async throws -> MemoDetail {
         var query: [URLQueryItem] = []
         if includeDeleted { query.append(.init(name: "includeDeleted", value: "1")) }
@@ -210,104 +296,18 @@ actor APIClient {
         return response.editSession
     }
 
-    // MARK: - AI note processing
-
-    func listAiPrompts(locale: String) async throws -> [AiPromptTemplate] {
-        let response: AiPromptsResponse = try await request(
-            path: "/api/v1/ai/prompts",
-            query: [.init(name: "locale", value: locale)]
-        )
-        return response.prompts
-    }
-
-    func suggestAiTags(_ input: AiTagSuggestionsInput) async throws -> AiTagSuggestionsResponse {
-        let prepared: AiPreparedTagSuggestions = try await request(path: "/api/v1/ai/tag-suggestions/prepare", method: "POST", body: input)
-        let generation = AiPreparedGeneration(provider: prepared.provider, baseUrl: prepared.baseUrl, apiKey: prepared.apiKey,
-            modelId: prepared.modelId, system: prepared.system, prompt: prepared.prompt, maxOutputTokens: prepared.maxOutputTokens,
-            resultBoundary: AiGenerationResultBoundary(start: "", end: ""))
-        let providerRequest = try AiDirectStream.providerRequest(for: generation)
-        let (bytes, response) = try await session.bytes(for: providerRequest)
-        guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
-            throw APIError(status: (response as? HTTPURLResponse)?.statusCode ?? 502, code: "ai_tag_suggestions_failed", message: "The model request failed.")
-        }
-        var text = ""
-        for try await line in bytes.lines {
-            try Task.checkCancellation()
-            guard line.hasPrefix("data:"), let data = line.dropFirst(5).trimmingCharacters(in: .whitespaces).data(using: .utf8),
-                  let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { continue }
-            text += AiDirectStream.extractDelta(provider: prepared.provider, payload: json).text
-        }
-        return AiTagSuggestionsResponse(suggestions: AiDirectStream.tagSuggestions(text, currentTags: prepared.currentTags, canonicalTags: prepared.canonicalTags))
-    }
-
-    func streamAiGeneration(_ input: AiGenerateInput) -> AsyncThrowingStream<AiStreamEvent, Error> {
-        let session = self.session
-        return AsyncThrowingStream { continuation in
-            let task = Task {
-                do {
-                    let prepared: AiPreparedGeneration = try await self.request(path: "/api/v1/ai/generate/prepare", method: "POST", body: input)
-                    try await Self.streamDirectProvider(prepared, session: session, continuation: continuation)
-                    continuation.finish()
-                } catch { continuation.finish(throwing: error) }
-            }
-            continuation.onTermination = { _ in task.cancel() }
-        }
-    }
-
-    private static func streamDirectProvider(
-        _ prepared: AiPreparedGeneration,
-        session: URLSession,
-        continuation: AsyncThrowingStream<AiStreamEvent, Error>.Continuation
-    ) async throws {
-        let request = try AiDirectStream.providerRequest(for: prepared)
-        let (bytes, response) = try await session.bytes(for: request)
-        guard let http = response as? HTTPURLResponse else {
-            throw APIError(status: -1, code: nil, message: "Invalid response")
-        }
-        guard (200 ..< 300).contains(http.statusCode) else {
-            var data = Data()
-            for try await byte in bytes { data.append(byte) }
-            let raw = String(data: data, encoding: .utf8) ?? HTTPURLResponse.localizedString(forStatusCode: http.statusCode)
-            throw APIError(status: http.statusCode, code: "ai_generation_failed", message: String(raw.prefix(1000)))
-        }
-        continuation.yield(AiStreamEvent(type: "start", text: nil, code: nil, message: nil, finishReason: nil, inputTokens: nil, outputTokens: nil))
-        let normalizer = AiGenerationStreamNormalizer(resultBoundary: prepared.resultBoundary)
-        var hasContent = false
-        var finishReason: String?
-        var inputTokens: Int?
-        var outputTokens: Int?
-        for try await line in bytes.lines {
-            try Task.checkCancellation()
-            guard line.hasPrefix("data:") else { continue }
-            let payload = line.dropFirst(5).trimmingCharacters(in: .whitespaces)
-            if payload.isEmpty || payload == "[DONE]" { continue }
-            guard let data = payload.data(using: .utf8),
-                  let json = try JSONSerialization.jsonObject(with: data) as? [String: Any] else { continue }
-            let delta = AiDirectStream.extractDelta(provider: prepared.provider, payload: json)
-            if let reason = delta.finishReason { finishReason = reason }
-            if let tokens = delta.inputTokens { inputTokens = tokens }
-            if let tokens = delta.outputTokens { outputTokens = tokens }
-            let text = normalizer.push(delta.text)
-            if text.isEmpty { continue }
-            hasContent = hasContent || !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-            continuation.yield(AiStreamEvent(type: "text-delta", text: text, code: nil, message: nil, finishReason: nil, inputTokens: nil, outputTokens: nil))
-        }
-        let trailing = normalizer.finish()
-        if !trailing.isEmpty {
-            hasContent = hasContent || !trailing.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-            continuation.yield(AiStreamEvent(type: "text-delta", text: trailing, code: nil, message: nil, finishReason: nil, inputTokens: nil, outputTokens: nil))
-        }
-        if !hasContent {
-            continuation.yield(AiStreamEvent(type: "error", text: nil, code: "ai_generation_failed", message: "The AI did not return a note result.", finishReason: nil, inputTokens: nil, outputTokens: nil))
-            return
-        }
-        continuation.yield(AiStreamEvent(type: "finish", text: nil, code: nil, message: nil, finishReason: finishReason, inputTokens: inputTokens, outputTokens: outputTokens))
-    }
-
     // MARK: - Templates
 
     func listTemplates() async throws -> [MemoTemplate] {
         let response: TemplatesResponse = try await request(path: "/api/v1/templates")
+        return response.templates
+    }
+
+    func listTemplateGallery(locale: String) async throws -> [MemoTemplateGalleryEntry] {
+        let response: TemplateGalleryResponse = try await request(
+            path: "/api/v1/templates/gallery",
+            query: [.init(name: "locale", value: locale)]
+        )
         return response.templates
     }
 
@@ -323,206 +323,7 @@ actor APIClient {
         return response.memo
     }
 
-    // MARK: - Resources / tokens / tags
-
-    func uploadMemoResource(memoId: String, filename: String, mimeType: String, data: Data) async throws -> Resource {
-        try await uploadMemoResourceParts(
-            memoId: memoId,
-            filename: filename,
-            mimeType: mimeType,
-            byteSize: data.count,
-            readPart: { range in data.subdata(in: range) }
-        )
-    }
-
-    /// Upload a file without retaining the complete attachment in process memory.
-    /// The file handle reads only the server-advertised multipart chunk for each request.
-    func uploadMemoResource(memoId: String, filename: String, mimeType: String, fileURL: URL) async throws -> Resource {
-        let values = try fileURL.resourceValues(forKeys: [.fileSizeKey, .isRegularFileKey])
-        guard values.isRegularFile == true, let byteSize = values.fileSize, byteSize > 0 else {
-            throw APIError(status: 0, code: nil, message: "Attachment file is unavailable")
-        }
-        let handle = try FileHandle(forReadingFrom: fileURL)
-        defer { try? handle.close() }
-        return try await uploadMemoResourceParts(
-            memoId: memoId,
-            filename: filename,
-            mimeType: mimeType,
-            byteSize: byteSize,
-            readPart: { range in
-                try handle.seek(toOffset: UInt64(range.lowerBound))
-                let data = try handle.read(upToCount: range.count) ?? Data()
-                guard data.count == range.count else {
-                    throw APIError(status: 0, code: nil, message: "Attachment file changed while uploading")
-                }
-                return data
-            }
-        )
-    }
-
-    private func uploadMemoResourceParts(
-        memoId: String,
-        filename: String,
-        mimeType: String,
-        byteSize: Int,
-        readPart: (Range<Int>) throws -> Data
-    ) async throws -> Resource {
-        struct StartBody: Encodable {
-            var filename: String
-            var mimeType: String
-            var byteSize: Int
-        }
-        struct Upload: Decodable {
-            var id: String
-            var partSize: Int
-            var partCount: Int
-        }
-        struct StartResponse: Decodable { var upload: Upload }
-
-        let started: StartResponse = try await request(
-            path: "/api/v1/memos/\(memoId)/resource-uploads",
-            method: "POST",
-            body: StartBody(filename: filename, mimeType: mimeType, byteSize: byteSize)
-        )
-
-        do {
-            for partNumber in 1 ... started.upload.partCount {
-                let start = (partNumber - 1) * started.upload.partSize
-                let end = min(start + started.upload.partSize, byteSize)
-                let chunk = try readPart(start ..< end)
-                var attempt = 0
-                while true {
-                    do {
-                        var partRequest = URLRequest(
-                            url: makeURL(path: "/api/v1/resource-uploads/\(started.upload.id)/parts/\(partNumber)")
-                        )
-                        partRequest.httpMethod = "PUT"
-                        partRequest.setValue("application/octet-stream", forHTTPHeaderField: "Content-Type")
-                        partRequest.setValue(String(chunk.count), forHTTPHeaderField: "Content-Length")
-                        if let token {
-                            partRequest.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
-                        }
-                        partRequest.httpBody = chunk
-                        _ = try await performRaw(partRequest)
-                        break
-                    } catch {
-                        attempt += 1
-                        let retryable = !(error is APIError)
-                            || ((error as? APIError).map { $0.status == 408 || $0.status == 429 || $0.status >= 500 } ?? false)
-                        if !retryable || attempt >= 3 { throw error }
-                        try await Task.sleep(for: .milliseconds(attempt * 250))
-                    }
-                }
-            }
-            let completed: ResourceResponse = try await request(
-                path: "/api/v1/resource-uploads/\(started.upload.id)/complete",
-                method: "POST",
-                body: EmptyBody()
-            )
-            return completed.resource
-        } catch {
-            let _: OkResponse? = try? await request(
-                path: "/api/v1/resource-uploads/\(started.upload.id)",
-                method: "DELETE"
-            )
-            throw error
-        }
-    }
-
-    /// Fetch a resource path (usually `/api/v1/resources/:id/blob`) with session auth.
-    func getResourceData(path: String) async throws -> (data: Data, mimeType: String) {
-        var request = URLRequest(url: makeURL(path: path))
-        request.httpMethod = "GET"
-        request.setValue("*/*", forHTTPHeaderField: "Accept")
-        if let token {
-            request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
-        }
-        let (data, response) = try await session.data(for: request)
-        guard let http = response as? HTTPURLResponse else {
-            throw APIError(status: -1, code: nil, message: "Invalid response")
-        }
-        if http.statusCode == 401 {
-            onUnauthorized?()
-        }
-        guard (200 ..< 300).contains(http.statusCode) else {
-            throw APIError(status: http.statusCode, code: nil, message: HTTPURLResponse.localizedString(forStatusCode: http.statusCode))
-        }
-        let header = http.value(forHTTPHeaderField: "Content-Type") ?? "application/octet-stream"
-        let mimeType = header.split(separator: ";").first.map(String.init)?.trimmingCharacters(in: .whitespacesAndNewlines)
-            ?? "application/octet-stream"
-        return (data, mimeType)
-    }
-
-    /// Download a protected resource directly to a temporary file without retaining
-    /// the complete response body in process memory.
-    func downloadResourceFile(path: String, suggestedFilename: String) async throws -> URL {
-        var request = URLRequest(url: makeURL(path: path))
-        request.httpMethod = "GET"
-        request.setValue("*/*", forHTTPHeaderField: "Accept")
-        if let token {
-            request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
-        }
-        let (temporaryURL, response) = try await session.download(for: request)
-        guard let http = response as? HTTPURLResponse else {
-            throw APIError(status: -1, code: nil, message: "Invalid response")
-        }
-        if http.statusCode == 401 {
-            onUnauthorized?()
-        }
-        guard (200 ..< 300).contains(http.statusCode) else {
-            throw APIError(
-                status: http.statusCode,
-                code: nil,
-                message: HTTPURLResponse.localizedString(forStatusCode: http.statusCode)
-            )
-        }
-
-        let safeName = suggestedFilename
-            .replacingOccurrences(of: "/", with: "_")
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-        let filename = safeName.isEmpty ? "resource.bin" : safeName
-        let directory = FileManager.default.temporaryDirectory
-            .appendingPathComponent("edgeever-share", isDirectory: true)
-        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-        let destination = directory.appendingPathComponent(filename)
-        if FileManager.default.fileExists(atPath: destination.path) {
-            try FileManager.default.removeItem(at: destination)
-        }
-        try FileManager.default.moveItem(at: temporaryURL, to: destination)
-        return destination
-    }
-
-    /// Fetch an absolute public URL and return bytes + mime (for file:// WebView display).
-    func getPublicURLData(_ absoluteURL: URL) async throws -> (data: Data, mimeType: String) {
-        var request = URLRequest(url: absoluteURL)
-        request.httpMethod = "GET"
-        request.setValue("*/*", forHTTPHeaderField: "Accept")
-        let (data, response) = try await session.data(for: request)
-        guard let http = response as? HTTPURLResponse else {
-            throw APIError(status: -1, code: nil, message: "Invalid response")
-        }
-        guard (200 ..< 300).contains(http.statusCode) else {
-            throw APIError(status: http.statusCode, code: nil, message: HTTPURLResponse.localizedString(forStatusCode: http.statusCode))
-        }
-        let header = http.value(forHTTPHeaderField: "Content-Type") ?? "application/octet-stream"
-        let mimeType = header.split(separator: ";").first.map(String.init)?.trimmingCharacters(in: .whitespacesAndNewlines)
-            ?? "application/octet-stream"
-        return (data, mimeType)
-    }
-
-    func renameResource(id: String, filename: String) async throws -> Resource {
-        struct Body: Encodable { var filename: String }
-        let response: ResourceResponse = try await request(
-            path: "/api/v1/resources/\(id)",
-            method: "PATCH",
-            body: Body(filename: filename)
-        )
-        return response.resource
-    }
-
-    func deleteResource(id: String) async throws {
-        let _: OkResponse = try await request(path: "/api/v1/resources/\(id)", method: "DELETE")
-    }
+    // MARK: - Tokens / tags / revisions / shares / users
 
     func listApiTokens() async throws -> ApiTokensResponse {
         try await request(path: "/api/v1/api-tokens")
@@ -657,13 +458,15 @@ actor APIClient {
 
     // MARK: - Core request
 
-    private struct EmptyBody: Encodable {}
+    struct EmptyBody: Encodable {}
+    private struct TotpBatchBody: Encodable { var batchId: String }
 
-    private func request<T: Decodable>(
+    func request<T: Decodable>(
         path: String,
         method: String = "GET",
         query: [URLQueryItem] = [],
-        body: (any Encodable)? = nil
+        body: (any Encodable)? = nil,
+        notifyUnauthorized: Bool = true
     ) async throws -> T {
         var request = URLRequest(url: makeURL(path: path, query: query))
         request.httpMethod = method
@@ -675,7 +478,7 @@ actor APIClient {
             request.setValue("application/json", forHTTPHeaderField: "Content-Type")
             request.httpBody = try EdgeEverJSON.encoder.encode(AnyEncodable(body))
         }
-        let data = try await performRaw(request)
+        let data = try await performRaw(request, notifyUnauthorized: notifyUnauthorized)
         return try EdgeEverJSON.decoder.decode(T.self, from: data)
     }
 
@@ -684,23 +487,53 @@ actor APIClient {
         return try EdgeEverJSON.decoder.decode(ResourceResponse.self, from: data)
     }
 
-    private func performRaw(_ request: URLRequest) async throws -> Data {
+    func performRaw(_ request: URLRequest, notifyUnauthorized: Bool = true) async throws -> Data {
         let (data, response) = try await session.data(for: request)
         guard let http = response as? HTTPURLResponse else {
             throw APIError(status: -1, code: nil, message: "Invalid response")
         }
-        if http.statusCode == 401 {
+        if http.statusCode == 401, notifyUnauthorized {
             onUnauthorized?()
         }
         guard (200 ..< 300).contains(http.statusCode) else {
-            let message = Self.parseErrorMessage(data: data) ?? HTTPURLResponse.localizedString(forStatusCode: http.statusCode)
-            let code = Self.parseErrorCode(data: data)
-            throw APIError(status: http.statusCode, code: code, message: message)
+            let error = Self.decodeAPIError(
+                status: http.statusCode,
+                data: data,
+                retryAfter: http.value(forHTTPHeaderField: "Retry-After")
+            )
+            if error.isMfaRebindRequired {
+                onMfaRebindRequired?()
+            }
+            throw error
         }
         return data
     }
 
-    private func makeURL(path: String, query: [URLQueryItem] = []) -> URL {
+    /// Build an `APIError` from an `{ "error": { code, message, details? } }` body.
+    static func decodeAPIError(status: Int, data: Data, retryAfter: String? = nil) -> APIError {
+        let message = parseErrorMessage(data: data) ?? HTTPURLResponse.localizedString(forStatusCode: status)
+        let code = parseErrorCode(data: data)
+        var challenge: MfaChallenge?
+        if code == "mfa_required" {
+            struct Envelope: Decodable {
+                struct Body: Decodable { var details: MfaChallenge? }
+                var error: Body
+            }
+            challenge = (try? EdgeEverJSON.decoder.decode(Envelope.self, from: data))?.error.details
+        }
+        let retrySeconds = retryAfter
+            .map { $0.trimmingCharacters(in: .whitespaces) }
+            .flatMap { Int($0) }
+        return APIError(
+            status: status,
+            code: code,
+            message: message,
+            mfaChallenge: challenge,
+            retryAfterSeconds: retrySeconds
+        )
+    }
+
+    func makeURL(path: String, query: [URLQueryItem] = []) -> URL {
         let base = baseURL.absoluteString.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
         let suffix = path.hasPrefix("/") ? path : "/\(path)"
         guard var components = URLComponents(string: base + suffix) else {
@@ -738,9 +571,14 @@ struct APIError: Error, LocalizedError, Equatable, Sendable {
     let status: Int
     let code: String?
     let message: String
+    /// Present when the login password step answered 401 `mfa_required`.
+    var mfaChallenge: MfaChallenge? = nil
+    /// Parsed `Retry-After` header (seconds) for 429 responses.
+    var retryAfterSeconds: Int? = nil
 
     var errorDescription: String? { message }
     var isUnauthorized: Bool { status == 401 }
+    var isMfaRebindRequired: Bool { status == 403 && code == "mfa_rebind_required" }
     var isRevisionConflict: Bool { code == "revision_conflict" || status == 409 }
     /// Server has no **memo** row for this id (update / edit-session).
     /// Tight match only — never treat notebook/resource/workspace "not found" as memo 404.

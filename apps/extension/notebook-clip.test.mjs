@@ -27,7 +27,13 @@ test("reports no notebook when 等待分类 is missing", () => {
 });
 
 test("tweet and the other direct clips resolve a notebook the account still has", () => {
-  const background = readFileSync(new URL("./src/background.ts", import.meta.url), "utf8");
+  const background = [
+    "./src/background.ts",
+    "./src/background/shared.ts",
+    "./src/background/image-archive.ts",
+    "./src/background/social-clips.ts",
+    "./src/background/page-platform-video.ts",
+  ].map((file) => readFileSync(new URL(file, import.meta.url), "utf8")).join("\n");
   expect(background).not.toContain("notebookId: settings.notebookId");
   for (const marker of [
     "await saveCapturedTweetNote",
@@ -36,7 +42,7 @@ test("tweet and the other direct clips resolve a notebook the account still has"
     "await saveCapturedZhihuNote",
     "await saveCapturedRedditPost",
   ]) {
-    const call = background.slice(background.indexOf(marker), background.indexOf(marker) + 280);
+    const call = background.slice(background.indexOf(marker) - 100, background.indexOf(marker) + 280);
     expect(call).toContain("notebookForClip(settings)");
   }
 });

@@ -19,11 +19,12 @@ bun run release -- \
   --change-en "Run required release checks in parallel." \
   --change-zh "并行执行发布所需检查。" \
   --change-locale "ja:必要なリリースチェックを並列実行します。" \
-  --change-commit "abcdef1"
+  --change-commit "abcdef1" \
+  --change-issue "123:en"
 ```
 
-Repeat `--change-en`, `--change-zh`, `--change-locale ja:`, and `--change-commit` as matching groups.
-Japanese What's New is required because the App Store listing includes Japanese.
+Repeat `--change-en`, `--change-zh`, `--change-locale ja:`, `--change-commit`, and `--change-issue` as matching groups.
+Japanese What's New is required because the App Store listing includes Japanese. Releases with iOS changes reject third-party platform/store references (such as Android, Windows, Linux, or Google Play) in App Store What's New; pass `--ios-change-en` / `--ios-change-zh` / `--ios-change-locale ja:` to override App Store What's New separately when cross-platform bullets mention them.
 One change may cover multiple comma-separated commits:
 
 ```bash
@@ -40,6 +41,40 @@ non-user-facing commit with a concrete reason:
 The coverage audit runs before any local or GitHub mutation; its mapping is
 stored in the tracking Issue. Use `--dry-run` to preview commit coverage, the
 native rebuild plan, and Release notes.
+
+### Automatic Follow-up for Resolved Issues
+
+Each change requires `--change-issue "123:en,456:zh"` to declare fully resolved
+Issues in the release repository and the discussion language: `en` for English,
+`zh` for Chinese, and `en` for mixed discussions. Use `--change-issue none` when
+there is no resolved Issue. PR numbers are rejected. Do not list merely related
+or partially implemented Issues; the script never infers closure from arbitrary
+`#number` mentions.
+
+`--dry-run` validates and displays the targets, and warns about any still-open
+`awaiting-release` Issues not listed in `--change-issue` (reminder only,
+non-blocking). The tracking Issue and release checkpoint retain the mapping, and
+Release notes automatically link these Issues. Resume a Draft with the same
+declarations. After all blocking post-publication desktop, Android, and GHCR
+audits pass, the script backlinks the Release in the selected language, closes
+each still-open target, and removes any `awaiting-release` label from finished
+Issues. Already-closed Issues get a backlink and label cleanup while retaining
+their closure reason. Non-blocking iOS delivery and Demo deployment jobs do not
+gate this follow-up.
+
+A failed backlink prevents that Issue from closing; other targets still proceed.
+Partial failures retain the published Release and leave the tracking Issue open,
+with an independent retry command:
+
+```bash
+bun run release -- --finish-issues vX.Y.Z
+```
+
+This command restores the saved plan and successful-audit receipt and only handles
+Issues; it does not republish or rebuild assets. Repeated runs do not duplicate
+backlinks. Missing plans or audit receipts, a different target commit, or a Release
+restored to Draft prevent closure. Add `--dry-run` to inspect the plan. Older
+releases without these records cannot use this entry point.
 
 ### External Contributor Credits
 
@@ -78,10 +113,6 @@ notes; edit the Draft directly to adjust credits.
   the desktop application by default; installation checks require an explicit
   `--install-desktop`.
   Demo deployment continues independently after its Actions URL is printed.
-- A separate workflow sends the same verified Git commit to CNB. CNB builds and
-  audits the public Tencent TCR image inside Tencent Cloud after the formal
-  Release is published. Its duration or failure does not block the GitHub
-  Release or return a published version to Draft.
 - After Draft native assets are prepared, publication is blocked unless the
   Android APK uses the Google Play app-signing certificate. If that gate fails,
   the Release remains a Draft. Run
@@ -94,10 +125,14 @@ notes; edit the Draft directly to adjust credits.
   Issue closed; retry with
   `bun run publish:stores -- --release vX.Y.Z --platform ios`. See
   [Mobile Store Delivery](store-delivery.md).
-- Web Clipper store submission is a separate official-repository workflow.
-  Run **Submit Web Clipper** after increasing `apps/extension/package.json`.
-  It does not run as part of `bun run release`, and its review does not change
-  a GitHub Release. See [Web Clipper store submission](extension-store.md).
+- When the audited range includes Web Clipper changes (`apps/extension/` or its
+  shared extension sources), `bun run release` validates the extension build and
+  syncs `apps/extension/package.json` to the main Release version. After the
+  formal Release is published, **Submit Web Clipper** automatically submits that
+  version to Chrome Web Store and Firefox AMO asynchronously without blocking or
+  altering the GitHub Release; when no extension files changed, the version stays
+  unchanged and the store workflow skips submission. Manual runs remain available
+  for standalone extension releases. See [Web Clipper store submission](extension-store.md).
 - Published desktop and Android audits read asset names and download
   installers through the release API URL. `gh release view --json assets` and
   `gh release download` can stay empty after a draft is published, and treating
@@ -108,29 +143,18 @@ notes; edit the Draft directly to adjust credits.
   `latest.yml`, manifest, signature, and checksum file and independently audits
   them before publication. See [Windows Preview security and updates](windows-preview.md).
 
-## Registry Credentials
-
-The official GitHub repository must define the `CNB_TCR_BUILD_PUSH_TOKEN`
-Actions secret with write access only to the CNB source mirror. The private CNB
-key repository provides `TCR_USERNAME` and `TCR_PASSWORD` to the trusted
-`push` and `tag_push` pipelines. For TCR Personal Edition, the username is the
-Tencent Cloud account ID and the password is the fixed registry password
-initialized in the TCR console. GHCR is the blocking Release gate. CNB builds
-TCR from the same Git commit, publishes the same public tags asynchronously,
-and independently verifies anonymous access and both supported architectures.
-Independent builds are not required to have the same registry digest.
-
 ## Failure and Resume
 
 - Validation, Windows signature/audit, Draft asset, or GHCR image failures leave
   the Release unpublished.
-- An asynchronous CNB/TCR build failure leaves the formal Release intact and is
-  repaired or rerun independently.
 - Rerunning the same command resumes a matching Draft created by an interrupted
   run instead of creating another Issue, commit, or Release.
 - A failed post-publication native or GHCR audit attempts to return the Release to
   Draft and leaves the Issue open.
-- After those audits pass, the script closes the tracking Issue before waiting
-  for App Store delivery. A later App Store failure leaves that Issue closed.
+- After those audits pass, the script closes the tracking Issue, automatically
+  deletes withdrawn Draft Releases superseded within the same release cycle and
+  closes their temporary tracking Issues as `not_planned` (cleanup errors only
+  log warnings and never block publication), and then waits for App Store
+  delivery. A later App Store failure leaves that Issue closed.
 - If an explicit application installation fails, the script restores the previous
   app from its macOS Trash backup when possible.
